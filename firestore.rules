@@ -179,6 +179,14 @@ service cloud.firestore {
       allow delete: if true; 
     }
 
+    match /stockAdjustments/{adjId} {
+      allow read, write: if true;
+    }
+
+    match /stockMovements/{movementId} {
+      allow read, write: if true;
+    }
+
     match /auditLogs/{logId} {
       allow read: if true;
       allow create: if isValidAuditLog(request.resource.data);

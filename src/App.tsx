@@ -106,7 +106,8 @@ import {
   setDoc,
   getDocs,
   where,
-  getDoc
+  getDoc,
+  runTransaction
 } from 'firebase/firestore';
 import { 
   getAuth, 
@@ -1125,8 +1126,8 @@ const InventoryRow = ({
   item: any, 
   sectionTitle: string, 
   subTitle: string,
-  onIncrement: (st: string, sbt: string, sz: string) => void,
-  onDecrement: (st: string, sbt: string, sz: string) => void,
+  onIncrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
+  onDecrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
   onEdit: (st: string, sbt: string, item: any) => void,
   onDelete: (st: string, sbt: string, sz: string, gsm: string, id: string) => void,
   isAdmin: boolean
@@ -1155,26 +1156,30 @@ const InventoryRow = ({
       {isAdmin ? (
         <div className="flex items-center justify-center gap-1">
           <button 
-            onClick={() => onIncrement(sectionTitle, subTitle, item.size)}
-            className="p-1 border border-emerald-200 text-emerald-600 rounded hover:bg-emerald-50"
+            onClick={() => onIncrement(sectionTitle, subTitle, item.size, item.gsm, item)}
+            className="p-1 border border-emerald-200 text-emerald-600 rounded hover:bg-emerald-50 cursor-pointer"
+            title="Stock In (+)"
           >
             <Plus size={10} />
           </button>
           <button 
-            onClick={() => onDecrement(sectionTitle, subTitle, item.size)}
-            className="p-1 border border-rose-200 text-rose-600 rounded hover:bg-rose-50"
+            onClick={() => onDecrement(sectionTitle, subTitle, item.size, item.gsm, item)}
+            className="p-1 border border-rose-200 text-rose-600 rounded hover:bg-rose-50 cursor-pointer"
+            title="Stock Out (-)"
           >
             <Minus size={10} />
           </button>
           <button 
             onClick={() => onEdit(sectionTitle, subTitle, item)}
-            className="p-1 border border-blue-200 text-blue-600 rounded hover:bg-blue-50"
+            className="p-1 border border-blue-200 text-blue-600 rounded hover:bg-blue-50 cursor-pointer"
+            title="Edit item"
           >
             <Edit2 size={10} />
           </button>
           <button 
             onClick={() => onDelete(sectionTitle, subTitle, item.size, item.gsm, item.id)}
-            className="p-1 border border-slate-400 text-slate-400 rounded hover:bg-slate-50"
+            className="p-1 border border-slate-400 text-slate-400 rounded hover:bg-slate-50 cursor-pointer"
+            title="Delete item"
           >
             <Trash2 size={10} />
           </button>
@@ -1197,8 +1202,8 @@ const InventoryTableSection = ({
   canEdit
 }: { 
   section: any,
-  onIncrement: (st: string, sbt: string, sz: string) => void,
-  onDecrement: (st: string, sbt: string, sz: string) => void,
+  onIncrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
+  onDecrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
   onEdit: (st: string, sbt: string, item: any) => void,
   onDelete: (st: string, sbt: string, sz: string, gsm: string, id: string) => void,
   canEdit: boolean
@@ -1759,6 +1764,7 @@ export default function App() {
     isWorkOrder?: boolean 
   } | null>(null);
   const [isProcessingStockOut, setIsProcessingStockOut] = useState(false);
+  const [isProcessingStockIn, setIsProcessingStockIn] = useState(false);
 
   // Quick Tracker State
   const [quickTrackerViewMode, setQuickTrackerViewMode] = useState<'combiner' | 'inout'>('combiner');
@@ -3043,16 +3049,301 @@ export default function App() {
     }
   };
 
-  const handleIncrement = (sectionTitle: string, subTitle: string, size: string) => {
-    const section = inventory.find(s => s.title === sectionTitle);
-    const sub = section?.subSections.find(ss => ss.title === subTitle);
-    const item = sub?.items.find(i => i.size === size);
+  // In-memory idempotency cache for transactions executed in this session
+  const processedAdjustments = useRef<Set<string>>(new Set());
+
+  /**
+   * Single Authoritative Atomic Stock Adjustment Service
+   * Formula: Closing Stock = Opening Stock + Signed Adjustment
+   * - Increase (+): delta > 0 -> Closing = Opening + Qty
+   * - Decrease (-): delta < 0 -> Closing = Opening - Qty
+   * Atomic Firestore Transaction guarantees consistency, prevents race conditions,
+   * rejects stale writes, and records an auditable stock adjustment ledger.
+   */
+  const applyStockAdjustment = async ({
+    itemId,
+    sectionTitle,
+    subTitle,
+    size,
+    gsm,
+    delta,
+    force = false,
+    onConfirmNegative,
+    transactionId,
+    source,
+    remarks,
+    unit
+  }: {
+    itemId?: string;
+    sectionTitle?: string;
+    subTitle?: string;
+    size: string;
+    gsm: string;
+    delta: number;
+    force?: boolean;
+    onConfirmNegative?: () => Promise<void>;
+    transactionId?: string;
+    source?: string;
+    remarks?: string;
+    unit?: string;
+  }): Promise<{ success: boolean; confirmedBalance?: number; openingBalance?: number; itemId?: string; error?: string }> => {
+    // 1. Quantity Validation
+    if (typeof delta !== 'number' || isNaN(delta) || !isFinite(delta)) {
+      toast.error('Invalid adjustment quantity.');
+      return { success: false, error: 'Invalid adjustment quantity' };
+    }
+    if (delta === 0) {
+      toast.error('Adjustment quantity must be non-zero.');
+      return { success: false, error: 'Zero adjustment quantity' };
+    }
+
+    // 2. Idempotency Check
+    const finalTxId = transactionId || `adj_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    if (processedAdjustments.current.has(finalTxId)) {
+      console.warn(`Transaction ID ${finalTxId} already processed. Returning cached success.`);
+      return { success: true };
+    }
+
+    const cleanSize = String(size || '').trim();
+    const cleanGsm = String(gsm || '').toUpperCase().replace('GSM', '').trim();
+    const normSize = cleanSize.replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+    const normGsm = cleanGsm.replace(/["\s]/g, '').toLowerCase();
+
+    // 3. Authoritative Document Resolution
+    let targetDocRef: any = null;
+    let initialDocData: any = null;
+
+    if (itemId) {
+      const candidateRef = doc(db, 'inventory', itemId);
+      const snap = await getDoc(candidateRef);
+      if (snap.exists()) {
+        targetDocRef = candidateRef;
+        initialDocData = snap.data();
+      }
+    }
+
+    if (!targetDocRef) {
+      // Direct query by size & GSM
+      const qExact = query(
+        collection(db, 'inventory'),
+        where('size', '==', cleanSize),
+        where('gsm', '==', cleanGsm)
+      );
+      const snapExact = await getDocs(qExact);
+      if (!snapExact.empty) {
+        targetDocRef = snapExact.docs[0].ref;
+        initialDocData = snapExact.docs[0].data();
+      } else {
+        // Fallback scan across all inventory documents by normalized size & GSM
+        const allSnap = await getDocs(collection(db, 'inventory'));
+        const matched = allSnap.docs.find(d => {
+          const dData = d.data();
+          const dSize = String(dData.size || '').replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+          const dGsm = String(dData.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
+          return dSize === normSize && dGsm === normGsm;
+        });
+        if (matched) {
+          targetDocRef = matched.ref;
+          initialDocData = matched.data();
+        }
+      }
+    }
+
+    if (!targetDocRef) {
+      const errMsg = `Inventory record not found for size: "${size}", GSM: "${gsm}". Adjustment stopped.`;
+      console.error(errMsg);
+      toast.error(errMsg);
+      return { success: false, error: errMsg };
+    }
+
+    // 4. Atomic Firestore Transaction Execution
+    try {
+      const txResult = await runTransaction(db, async (tx) => {
+        const itemSnap = await tx.get(targetDocRef);
+        if (!itemSnap.exists()) {
+          throw new Error(`Inventory item no longer exists in database.`);
+        }
+
+        const data = itemSnap.data() as any;
+        const openingStock = Number(data.stock) || 0;
+        const newStock = Math.round((openingStock + delta) * 100) / 100;
+
+        // Check negative stock authorization
+        if (newStock < 0 && !force) {
+          return {
+            requiresNegativeWarning: true,
+            openingStock,
+            newStock,
+            data,
+            docId: itemSnap.id
+          };
+        }
+
+        const minQuantity = data.minQuantity !== undefined ? Number(data.minQuantity) : 100;
+        tx.update(targetDocRef, {
+          stock: newStock,
+          isLow: newStock < minQuantity,
+          lastUpdated: Timestamp.now()
+        });
+
+        return {
+          requiresNegativeWarning: false,
+          openingStock,
+          newStock,
+          data,
+          docId: itemSnap.id
+        };
+      });
+
+      if (txResult.requiresNegativeWarning) {
+        setNegativeStockWarning({
+          sectionTitle: sectionTitle || txResult.data.sectionTitle || '',
+          subTitle: subTitle || txResult.data.subSectionTitle || '',
+          size,
+          gsm,
+          delta,
+          onConfirm: onConfirmNegative || (async () => {}),
+          itemId: txResult.docId
+        });
+        return { success: false, error: 'Negative stock requires user confirmation' };
+      }
+
+      // Mark transaction ID as processed to prevent duplicate executions
+      processedAdjustments.current.add(finalTxId);
+
+      // 5. Authoritative Audit Trail Recording in stockAdjustments
+      const isDouble = String(size).includes('*');
+      const resolvedUnit = unit || (isDouble ? 'GROSS' : 'KG');
+      const adjType = delta > 0 ? 'INCREASE' : 'DECREASE';
+
+      try {
+        await addDoc(collection(db, 'stockAdjustments'), {
+          transactionId: finalTxId,
+          itemId: txResult.docId,
+          size: txResult.data.size || size,
+          gsm: String(txResult.data.gsm || gsm).replace(/GSM/i, '').trim(),
+          adjustmentType: adjType,
+          quantity: Math.abs(delta),
+          signedAdjustment: delta,
+          unit: resolvedUnit,
+          openingBalance: txResult.openingStock,
+          closingBalance: txResult.newStock,
+          date: new Date().toISOString().split('T')[0],
+          timestamp: Timestamp.now(),
+          user: userName || auth.currentUser?.displayName || 'Admin',
+          remarks: remarks || '',
+          source: source || (delta > 0 ? 'STOCK_IN' : 'STOCK_OUT')
+        });
+      } catch (auditError) {
+        console.warn('Failed to record stockAdjustment audit ledger:', auditError);
+      }
+
+      // 6. Synchronize Local UI State Directly with Confirmed Transaction Result
+      setInventory(prev => prev.map(sec => ({
+        ...sec,
+        subSections: sec.subSections.map((sub: any) => ({
+          ...sub,
+          items: sub.items.map((it: any) => {
+            const isTargetId = Boolean(txResult.docId && it.id === txResult.docId);
+            const itSize = String(it.size || '').replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+            const itGsm = String(it.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
+            const isTargetSku = itSize === normSize && itGsm === normGsm;
+
+            if (isTargetId || isTargetSku) {
+              const minQ = it.minQuantity !== undefined ? Number(it.minQuantity) : 100;
+              return {
+                ...it,
+                stock: txResult.newStock,
+                isLow: txResult.newStock < minQ
+              };
+            }
+            return it;
+          })
+        }))
+      })));
+
+      return {
+        success: true,
+        confirmedBalance: txResult.newStock,
+        openingBalance: txResult.openingStock,
+        itemId: txResult.docId
+      };
+    } catch (txErr: any) {
+      console.error('Stock adjustment transaction error:', txErr);
+      handleFirestoreError(txErr, OperationType.UPDATE, 'inventory');
+      toast.error(txErr.message || 'Failed to update stock');
+      return { success: false, error: txErr.message };
+    }
+  };
+
+  const updateStock = async (
+    sectionTitle: string, 
+    subTitle: string, 
+    size: string, 
+    gsm: string, 
+    delta: number, 
+    force: boolean = false, 
+    onConfirm?: () => Promise<void>, 
+    itemId?: string,
+    meta?: { transactionId?: string; source?: string; remarks?: string; unit?: string }
+  ): Promise<boolean> => {
+    const res = await applyStockAdjustment({
+      itemId,
+      sectionTitle,
+      subTitle,
+      size,
+      gsm,
+      delta,
+      force,
+      onConfirmNegative: onConfirm,
+      transactionId: meta?.transactionId,
+      source: meta?.source,
+      remarks: meta?.remarks,
+      unit: meta?.unit
+    });
+    return res.success;
+  };
+
+  const updateStockByGlobal = async (size: string, gsm: string, delta: number, remarks?: string): Promise<boolean> => {
+    const res = await applyStockAdjustment({
+      size,
+      gsm,
+      delta,
+      force: true,
+      source: 'GLOBAL_SYNC',
+      remarks
+    });
+    return res.success;
+  };
+
+  const handleIncrement = (sectionTitle: string, subTitle: string, size: string, gsm?: string, passedItem?: any) => {
+    let item = passedItem;
+    if (!item) {
+      const normSize = String(size || '').replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+      const normGsm = gsm ? String(gsm).toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase() : '';
+      for (const s of inventory) {
+        for (const ss of s.subSections) {
+          const found = ss.items.find((i: any) => {
+            const isz = String(i.size || '').replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+            const igsm = String(i.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
+            return isz === normSize && (!normGsm || igsm === normGsm);
+          });
+          if (found) {
+            item = found;
+            break;
+          }
+        }
+        if (item) break;
+      }
+    }
     
     if (item) {
       const now = new Date();
+      const isDouble = String(item.size || size || '').includes('*');
+      const unit = isDouble ? 'GROSS' : 'KG';
       setStockInItem({
-        sectionTitle,
-        subTitle,
+        sectionTitle: sectionTitle || item.sectionTitle || '',
+        subTitle: subTitle || item.subSectionTitle || '',
         item,
         formData: {
           date: now.toISOString().split('T')[0],
@@ -3061,7 +3352,8 @@ export default function App() {
           quantity: '',
           invoiceNo: '',
           storageLocation: '',
-          remarks: ''
+          remarks: '',
+          unit
         }
       });
     }
@@ -3069,47 +3361,90 @@ export default function App() {
 
   const handleConfirmStockIn = async () => {
     if (!stockInItem || !stockInItem.formData.quantity) return;
+    if (isProcessingStockIn) return;
     
-    const quantity = parseInt(stockInItem.formData.quantity) || 0;
+    const quantity = parseFloat(stockInItem.formData.quantity);
+    if (isNaN(quantity) || quantity <= 0) {
+      toast.error('Please enter a valid quantity greater than zero.');
+      return;
+    }
 
-    const followUp = async () => {
-      try {
-        await addDoc(collection(db, 'stockInLogs'), {
-          date: stockInItem.formData.date,
-          month: stockInItem.formData.month,
-          size: stockInItem.item.size,
-          gsm: stockInItem.item.gsm,
-          quantity: quantity,
-          company: stockInItem.formData.company,
-          invoice: stockInItem.formData.invoiceNo,
-          storageLoc: stockInItem.formData.storageLocation,
-          remarks: stockInItem.formData.remarks,
-          timestamp: Timestamp.now()
-        });
-        logAction(`Stock In: ${quantity} units of ${stockInItem.item.size}x${stockInItem.item.gsm} for ${stockInItem.formData.company}`);
-        setStockInItem(null);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, 'stockInLogs');
+    setIsProcessingStockIn(true);
+    const txId = `in_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const isDouble = String(stockInItem.item.size || '').includes('*');
+    const unit = stockInItem.formData.unit || (isDouble ? 'GROSS' : 'KG');
+
+    try {
+      const success = await updateStock(
+        stockInItem.sectionTitle, 
+        stockInItem.subTitle, 
+        stockInItem.item.size, 
+        stockInItem.item.gsm, 
+        quantity, 
+        false, 
+        undefined, 
+        stockInItem.item.id,
+        { transactionId: txId, source: 'STOCK_IN', remarks: stockInItem.formData.remarks, unit }
+      );
+      
+      if (success) {
+        try {
+          await addDoc(collection(db, 'stockInLogs'), {
+            transactionId: txId,
+            date: stockInItem.formData.date,
+            month: stockInItem.formData.month,
+            size: stockInItem.item.size,
+            gsm: stockInItem.item.gsm,
+            quantity: quantity,
+            unit,
+            company: stockInItem.formData.company,
+            invoice: stockInItem.formData.invoiceNo,
+            storageLoc: stockInItem.formData.storageLocation,
+            remarks: stockInItem.formData.remarks,
+            timestamp: Timestamp.now()
+          });
+          logAction(`Stock In: ${quantity} ${unit} of ${stockInItem.item.size}x${stockInItem.item.gsm} for ${stockInItem.formData.company}`);
+          setStockInItem(null);
+          toast.success(`Successfully added +${quantity} ${unit} to Main Inventory`);
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, 'stockInLogs');
+        }
       }
-    };
-    
-    const success = await updateStock(stockInItem.sectionTitle, stockInItem.subTitle, stockInItem.item.size, stockInItem.item.gsm, quantity, false, followUp, stockInItem.item.id);
-    
-    if (success) {
-      await followUp();
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to update stock');
+    } finally {
+      setIsProcessingStockIn(false);
     }
   };
 
-  const handleDecrement = (sectionTitle: string, subTitle: string, size: string) => {
-    const section = inventory.find(s => s.title === sectionTitle);
-    const sub = section?.subSections.find(ss => ss.title === subTitle);
-    const item = sub?.items.find(i => i.size === size);
+  const handleDecrement = (sectionTitle: string, subTitle: string, size: string, gsm?: string, passedItem?: any) => {
+    let item = passedItem;
+    if (!item) {
+      const normSize = String(size || '').replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+      const normGsm = gsm ? String(gsm).toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase() : '';
+      for (const s of inventory) {
+        for (const ss of s.subSections) {
+          const found = ss.items.find((i: any) => {
+            const isz = String(i.size || '').replace(/["\s]/g, '').replace(/x/gi, '*').toLowerCase();
+            const igsm = String(i.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
+            return isz === normSize && (!normGsm || igsm === normGsm);
+          });
+          if (found) {
+            item = found;
+            break;
+          }
+        }
+        if (item) break;
+      }
+    }
     
     if (item) {
       const now = new Date();
+      const isDouble = String(item.size || size || '').includes('*');
+      const unit = isDouble ? 'GROSS' : 'KG';
       setStockOutItem({
-        sectionTitle,
-        subTitle,
+        sectionTitle: sectionTitle || item.sectionTitle || '',
+        subTitle: subTitle || item.subSectionTitle || '',
         item,
         formData: {
           date: now.toISOString().split('T')[0],
@@ -3118,8 +3453,8 @@ export default function App() {
           quantity: '',
           itemCode: '',
           workName: '',
-          unit: 'GROSS',
-          cuttingSize: '',
+          unit,
+          cuttingSize: item.size || '',
           sheets: '',
           status: 'Cutting',
           priority: 'Medium',
@@ -3138,13 +3473,16 @@ export default function App() {
       return;
     }
     
-    const quantity = parseFloat(stockOutItem.formData.quantity) || 0;
-    if (quantity <= 0) {
+    const quantity = parseFloat(stockOutItem.formData.quantity);
+    if (isNaN(quantity) || quantity <= 0) {
       toast.error('Please enter a valid quantity greater than zero.');
       return;
     }
 
     setIsProcessingStockOut(true);
+    const txId = `out_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const isDouble = String(stockOutItem.item?.size || stockOutItem.formData.cuttingSize || '').includes('*');
+    const unit = stockOutItem.formData.unit || (isDouble ? 'GROSS' : 'KG');
 
     const followUp = async () => {
       try {
@@ -3162,11 +3500,12 @@ export default function App() {
 
         // 1. Add to pendingWorks
         await addDoc(collection(db, 'pendingWorks'), {
+          transactionId: txId,
           date: stockOutItem.formData.date || new Date().toISOString().split('T')[0],
           size: sizeVal,
           gsm: gsmVal,
           qty: quantity,
-          unit: stockOutItem.formData.unit || 'GROSS',
+          unit,
           company: stockOutItem.formData.company || '',
           itemCode: stockOutItem.formData.itemCode || '',
           workName: workNameVal,
@@ -3175,38 +3514,18 @@ export default function App() {
           priority: (stockOutItem.formData.priority || 'MEDIUM').toUpperCase(),
           status: pendingStatus,
           remarks: stockOutItem.formData.remarks || '',
-          timestamp: Timestamp.now()
-        });
-
-        // 2. Add to stockOutLogs for historical records
-        await addDoc(collection(db, 'stockOutLogs'), {
-          date: stockOutItem.formData.date || new Date().toISOString().split('T')[0],
-          month: stockOutItem.formData.month || new Date().toLocaleString('default', { month: 'long' }),
-          company: stockOutItem.formData.company || '',
-          itemCode: stockOutItem.formData.itemCode || '',
-          workName: workNameVal,
-          unit: stockOutItem.formData.unit || 'GROSS',
-          cutSize: cutSizeVal,
-          sheets: sheetsValue,
-          status: pendingStatus,
-          priority: (stockOutItem.formData.priority || 'MEDIUM').toUpperCase(),
-          remarks: stockOutItem.formData.remarks || '',
-          size: sizeVal,
-          gsm: gsmVal,
-          out: quantity,
           timestamp: Timestamp.now()
         });
         
-        logAction(`Stock out processed: ${workNameVal} (${quantity} ${stockOutItem.formData.unit || 'GROSS'})`);
-        toast.success('Stock deducted & added to Pending Works successfully!');
+        logAction(`Stock out processed: ${workNameVal} (${quantity} ${unit})`);
+        toast.success(`Deducted ${quantity} ${unit} from Main Inventory & added to Pending Works!`);
         
         if (stockOutItem.isWorkOrder) {
-          // Trigger success flow for Work Order
           setSuccessWorkOrderDetails({
             workName: workNameVal,
             size: sizeVal,
             gsm: gsmVal,
-            totalGross: stockOutItem.formData.quantity + ' ' + (stockOutItem.formData.unit || 'GROSS')
+            totalGross: stockOutItem.formData.quantity + ' ' + unit
           });
           setShowWorkOrderSuccessModal(true);
         }
@@ -3228,234 +3547,18 @@ export default function App() {
         -quantity, 
         false, 
         followUp,
-        stockOutItem.item?.id
+        stockOutItem.item?.id,
+        { transactionId: txId, source: 'STOCK_OUT', remarks: stockOutItem.formData.remarks, unit }
       );
       
       if (success) {
         await followUp();
       } else {
-        // If updateStock returned false (e.g. negative stock warning dialog opened), release lock so modal action can proceed
         setIsProcessingStockOut(false);
       }
     } catch (err: any) {
       setIsProcessingStockOut(false);
       toast.error(err.message || 'Failed to update stock');
-    }
-  };
-
-  const updateStock = async (sectionTitle: string, subTitle: string, size: string, gsm: string, delta: number, force: boolean = false, onConfirm?: () => Promise<void>, itemId?: string): Promise<boolean> => {
-    try {
-      let docRef: any = null;
-      let currentData: any = null;
-
-      if (itemId) {
-        docRef = doc(db, 'inventory', itemId);
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-          currentData = docSnap.data();
-        }
-      }
-
-      const cleanSize = String(size || '').trim();
-      const cleanGsm = String(gsm || '').toUpperCase().replace('GSM', '').trim();
-      const normSize = cleanSize.replace(/["\s]/g, '').toLowerCase();
-      const normGsm = cleanGsm.replace(/["\s]/g, '').toLowerCase();
-
-      if (!docRef || !currentData) {
-        const qExact = query(
-          collection(db, 'inventory'),
-          where('sectionTitle', '==', sectionTitle),
-          where('subSectionTitle', '==', subTitle),
-          where('size', '==', size),
-          where('gsm', '==', gsm)
-        );
-        let snapshot = await getDocs(qExact);
-
-        if (snapshot.empty) {
-          const q = query(
-            collection(db, 'inventory'), 
-            where('size', '==', size),
-            where('gsm', '==', gsm)
-          );
-          snapshot = await getDocs(q);
-        }
-
-        if (snapshot.empty) {
-          const qClean = query(
-            collection(db, 'inventory'), 
-            where('size', '==', cleanSize),
-            where('gsm', '==', cleanGsm)
-          );
-          snapshot = await getDocs(qClean);
-        }
-
-        if (!snapshot.empty) {
-          docRef = snapshot.docs[0].ref;
-          currentData = snapshot.docs[0].data();
-        } else {
-          const allSnap = await getDocs(collection(db, 'inventory'));
-          const matchedDoc = allSnap.docs.find(d => {
-            const data = d.data();
-            const dSec = String(data.sectionTitle || '').trim();
-            const dSub = String(data.subSectionTitle || '').trim();
-            const dSize = String(data.size || '').replace(/["\s]/g, '').toLowerCase();
-            const dGsm = String(data.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
-            const secMatch = !sectionTitle || dSec === String(sectionTitle || '').trim();
-            const subMatch = !subTitle || dSub === String(subTitle || '').trim();
-            return secMatch && subMatch && dSize === normSize && dGsm === normGsm;
-          });
-          if (matchedDoc) {
-            docRef = matchedDoc.ref;
-            currentData = matchedDoc.data();
-          } else if (allSnap.docs.length > 0) {
-            const matchedDoc2 = allSnap.docs.find(d => {
-              const data = d.data();
-              const dSize = String(data.size || '').replace(/["\s]/g, '').toLowerCase();
-              const dGsm = String(data.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
-              return dSize === normSize && dGsm === normGsm;
-            });
-            if (matchedDoc2) {
-              docRef = matchedDoc2.ref;
-              currentData = matchedDoc2.data();
-            }
-          }
-        }
-      }
-
-      if (docRef && currentData) {
-        const currentStock = Number(currentData.stock) || 0;
-        const newStock = currentStock + delta;
-
-        if (newStock < 0 && !force) {
-          setNegativeStockWarning({ sectionTitle, subTitle, size, gsm, delta, onConfirm: onConfirm || (async () => {}), itemId });
-          return false;
-        }
-
-        await updateDoc(docRef, {
-          stock: newStock,
-          isLow: newStock < (currentData.minQuantity || 100)
-        });
-      } else {
-        console.warn(`Could not find inventory item matching section: "${sectionTitle}", sub: "${subTitle}", size: "${size}", gsm: "${gsm}" to adjust stock by ${delta}`);
-        return false;
-      }
-
-      // Always update local inventory state immediately so all views reflect the adjustment
-      setInventory(prev => prev.map(section => {
-        if (sectionTitle && section.title !== sectionTitle) return section;
-        return {
-          ...section,
-          subSections: section.subSections.map((sub: any) => {
-            if (subTitle && sub.title !== subTitle) return sub;
-            return {
-              ...sub,
-              items: sub.items.map((it: any) => {
-                const itSize = String(it.size || '').trim().replace(/["\s]/g, '').toLowerCase();
-                const itGsm = String(it.gsm || '').toUpperCase().replace('GSM', '').trim().replace(/["\s]/g, '').toLowerCase();
-                const idMatch = itemId && it.id ? it.id === itemId : true;
-                if (idMatch && itSize === normSize && itGsm === normGsm) {
-                  const newStk = (Number(it.stock) || 0) + delta;
-                  return { ...it, stock: newStk, isLow: newStk < (it.minQuantity || 100) };
-                }
-                return it;
-              })
-            };
-          })
-        };
-      }));
-
-      return true;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, 'inventory');
-      return false;
-    }
-  };
-
-  const updateStockByGlobal = async (size: string, gsm: string, delta: number): Promise<boolean> => {
-    try {
-      const cleanSize = String(size || '').trim();
-      const cleanGsm = String(gsm || '').toUpperCase().replace('GSM', '').trim();
-      const normSize = cleanSize.replace(/["\s]/g, '').toLowerCase();
-      const normGsm = cleanGsm.replace(/["\s]/g, '').toLowerCase();
-
-      // Immediate local state update for instant UI feedback on Full Inventory & Dashboard
-      setInventory(prev => prev.map(section => ({
-        ...section,
-        subSections: section.subSections.map((sub: any) => ({
-          ...sub,
-          items: sub.items.map((it: any) => {
-            const itSize = String(it.size || '').trim().replace(/["\s]/g, '').toLowerCase();
-            const itGsm = String(it.gsm || '').toUpperCase().replace('GSM', '').trim().replace(/["\s]/g, '').toLowerCase();
-            if (itSize === normSize && itGsm === normGsm) {
-              const newStk = (it.stock || 0) + delta;
-              return { ...it, stock: newStk, isLow: newStk < (it.minQuantity || 100) };
-            }
-            return it;
-          })
-        }))
-      })));
-
-      // 1. Exact query match
-      const q = query(
-        collection(db, 'inventory'),
-        where('size', '==', cleanSize),
-        where('gsm', '==', cleanGsm)
-      );
-      let snapshot = await getDocs(q);
-      if (!snapshot.empty) {
-        const docRef = snapshot.docs[0].ref;
-        const currentData = snapshot.docs[0].data();
-        const newStock = (currentData.stock || 0) + delta;
-        await updateDoc(docRef, {
-          stock: newStock,
-          isLow: newStock < (currentData.minQuantity || 100)
-        });
-        return true;
-      }
-
-      // 2. Query with raw input
-      const qRaw = query(
-        collection(db, 'inventory'),
-        where('size', '==', size),
-        where('gsm', '==', gsm)
-      );
-      const snapRaw = await getDocs(qRaw);
-      if (!snapRaw.empty) {
-        const docRef = snapRaw.docs[0].ref;
-        const currentData = snapRaw.docs[0].data();
-        const newStock = (currentData.stock || 0) + delta;
-        await updateDoc(docRef, {
-          stock: newStock,
-          isLow: newStock < (currentData.minQuantity || 100)
-        });
-        return true;
-      }
-
-      // 3. Fallback normalized scan across all inventory documents
-      const allSnap = await getDocs(collection(db, 'inventory'));
-      const matchedDoc = allSnap.docs.find(d => {
-        const data = d.data();
-        const dSize = String(data.size || '').replace(/["\s]/g, '').toLowerCase();
-        const dGsm = String(data.gsm || '').toUpperCase().replace('GSM', '').replace(/["\s]/g, '').toLowerCase();
-        return dSize === normSize && dGsm === normGsm;
-      });
-
-      if (matchedDoc) {
-        const docRef = matchedDoc.ref;
-        const currentData = matchedDoc.data();
-        const newStock = (currentData.stock || 0) + delta;
-        await updateDoc(docRef, {
-          stock: newStock,
-          isLow: newStock < (currentData.minQuantity || 100)
-        });
-        return true;
-      }
-
-      console.warn(`Could not find inventory item matching size: "${size}" and gsm: "${gsm}" to adjust stock by ${delta}`);
-      return false;
-    } catch (error) {
-      console.error("Failed to update stock globally:", error);
-      return false;
     }
   };
 
@@ -5446,7 +5549,7 @@ export default function App() {
                         <h3 className="text-xl font-bold text-white tracking-tight">
                           STOCK IN - {stockInItem.item.size} ({stockInItem.item.gsm})
                         </h3>
-                        <button onClick={() => setStockInItem(null)} className="text-white/80 hover:text-white transition-colors">
+                        <button onClick={() => setStockInItem(null)} className="text-white/80 hover:text-white transition-colors cursor-pointer">
                           <X size={24} />
                         </button>
                       </div>
@@ -5501,12 +5604,14 @@ export default function App() {
                             <label className="text-sm font-semibold text-slate-600">Quantity (In)</label>
                             <input 
                               type="number" 
+                              step="any"
+                              placeholder="Enter quantity..."
                               value={stockInItem.formData.quantity || ''}
                               onChange={(e) => setStockInItem({
                                 ...stockInItem,
                                 formData: { ...stockInItem.formData, quantity: e.target.value }
                               })}
-                              className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-bold"
+                              className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-semibold"
                             />
                           </div>
                         </div>
@@ -5554,16 +5659,26 @@ export default function App() {
                         <div className="flex items-center justify-end gap-4 pt-4 border-t border-slate-100">
                           <button 
                             onClick={() => setStockInItem(null)}
-                            className="px-8 py-3 text-sm font-bold text-slate-600 hover:text-slate-800 transition-colors"
+                            className="px-8 py-3 text-sm font-bold text-slate-600 hover:text-slate-800 transition-colors cursor-pointer"
                           >
                             Cancel
                           </button>
                           <button 
+                            disabled={isProcessingStockIn}
                             onClick={handleConfirmStockIn}
-                            className="flex items-center gap-2 bg-[#22c55e] text-white px-10 py-3 rounded-2xl text-sm font-bold hover:bg-emerald-600 transition-all shadow-lg shadow-emerald-500/20"
+                            className="flex items-center gap-2 bg-[#22c55e] text-white px-10 py-3.5 rounded-2xl text-sm font-black hover:bg-emerald-600 transition-all shadow-lg shadow-emerald-500/20 cursor-pointer disabled:opacity-50"
                           >
-                            <Save size={18} />
-                            Confirm
+                            {isProcessingStockIn ? (
+                              <>
+                                <Loader2 size={18} className="animate-spin" />
+                                Processing...
+                              </>
+                            ) : (
+                              <>
+                                <Save size={18} />
+                                Confirm
+                              </>
+                            )}
                           </button>
                         </div>
                       </div>
@@ -6291,12 +6406,34 @@ export default function App() {
                           </div>
                           <div className="space-y-1.5">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Quantity</label>
-                            <input 
-                              type="number" 
-                              value={editingLog.quantity}
-                              onChange={(e) => setEditingLog({ ...editingLog, quantity: parseInt(e.target.value) || 0 })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold text-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
-                            />
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cur = parseInt(editingLog.quantity) || 0;
+                                  setEditingLog({ ...editingLog, quantity: Math.max(0, cur - 1) });
+                                }}
+                                className="w-10 h-10 bg-slate-100 hover:bg-emerald-50 text-emerald-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
+                              >
+                                <Minus size={16} />
+                              </button>
+                              <input 
+                                type="number" 
+                                value={editingLog.quantity}
+                                onChange={(e) => setEditingLog({ ...editingLog, quantity: parseInt(e.target.value) || 0 })}
+                                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-center text-sm font-bold text-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cur = parseInt(editingLog.quantity) || 0;
+                                  setEditingLog({ ...editingLog, quantity: cur + 1 });
+                                }}
+                                className="w-10 h-10 bg-slate-100 hover:bg-emerald-50 text-emerald-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
+                              >
+                                <Plus size={16} />
+                              </button>
+                            </div>
                           </div>
                           <div className="space-y-1.5">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Company</label>
@@ -6744,12 +6881,34 @@ export default function App() {
                             </div>
                             <div className="space-y-1.5">
                               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Quantity Out</label>
-                              <input 
-                                type="number" 
-                                value={editingStockOutLog.out}
-                                onChange={(e) => setEditingStockOutLog({ ...editingStockOutLog, out: parseInt(e.target.value) || 0 })}
-                                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold text-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
-                              />
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cur = parseInt(editingStockOutLog.out) || 0;
+                                    setEditingStockOutLog({ ...editingStockOutLog, out: Math.max(0, cur - 1) });
+                                  }}
+                                  className="w-10 h-10 bg-slate-100 hover:bg-rose-50 text-rose-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
+                                >
+                                  <Minus size={16} />
+                                </button>
+                                <input 
+                                  type="number" 
+                                  value={editingStockOutLog.out}
+                                  onChange={(e) => setEditingStockOutLog({ ...editingStockOutLog, out: parseInt(e.target.value) || 0 })}
+                                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-center text-sm font-bold text-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cur = parseInt(editingStockOutLog.out) || 0;
+                                    setEditingStockOutLog({ ...editingStockOutLog, out: cur + 1 });
+                                  }}
+                                  className="w-10 h-10 bg-slate-100 hover:bg-rose-50 text-rose-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
+                                >
+                                  <Plus size={16} />
+                                </button>
+                              </div>
                             </div>
                             <div className="space-y-1.5">
                               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Work Name</label>
@@ -7503,14 +7662,98 @@ export default function App() {
                               className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold text-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
                             />
                           </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Quantity</label>
-                            <input 
-                              type="number" 
-                              value={editingPendingWork.qty}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, qty: parseInt(e.target.value) || 0 })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
+                          <div className="space-y-2 col-span-2 bg-blue-50/50 p-4 rounded-2xl border border-blue-100">
+                            <div className="flex items-center justify-between">
+                              <label className="text-[10px] font-black text-blue-900 uppercase tracking-widest">
+                                Work Quantity ({editingPendingWork.unit || 'GROSS'})
+                              </label>
+                              {(() => {
+                                const orig = pendingWorks.find(w => w.id === editingPendingWork.id);
+                                if (!orig) return null;
+                                return (
+                                  <span className="text-[11px] font-bold text-slate-500">
+                                    Original Qty: <strong className="text-slate-800">{orig.qty}</strong>
+                                  </span>
+                                );
+                              })()}
+                            </div>
+
+                            {/* Direct Input with Minus & Plus Buttons */}
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cur = parseInt(editingPendingWork.qty) || 0;
+                                  const next = Math.max(0, cur - 1);
+                                  setEditingPendingWork({ ...editingPendingWork, qty: next });
+                                }}
+                                className="w-11 h-11 bg-white border-2 border-blue-200 text-blue-600 rounded-xl flex items-center justify-center font-black text-lg hover:bg-blue-100 active:scale-95 transition-all shadow-xs cursor-pointer select-none shrink-0"
+                                title="Decrease Quantity (-1)"
+                              >
+                                <Minus size={20} />
+                              </button>
+
+                              <div className="relative flex-1">
+                                <input 
+                                  type="number" 
+                                  value={editingPendingWork.qty}
+                                  onChange={(e) => setEditingPendingWork({ ...editingPendingWork, qty: parseInt(e.target.value) || 0 })}
+                                  className="w-full bg-white border-2 border-blue-200 focus:border-blue-500 rounded-xl px-4 py-2.5 text-center text-lg font-black text-slate-900 focus:outline-none focus:ring-4 focus:ring-blue-500/15 transition-all"
+                                />
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cur = parseInt(editingPendingWork.qty) || 0;
+                                  setEditingPendingWork({ ...editingPendingWork, qty: cur + 1 });
+                                }}
+                                className="w-11 h-11 bg-white border-2 border-blue-200 text-blue-600 rounded-xl flex items-center justify-center font-black text-lg hover:bg-blue-100 active:scale-95 transition-all shadow-xs cursor-pointer select-none shrink-0"
+                                title="Increase Quantity (+1)"
+                              >
+                                <Plus size={20} />
+                              </button>
+                            </div>
+
+                            {/* Presets */}
+                            <div className="flex items-center justify-between gap-1 pt-0.5">
+                              <div className="flex items-center gap-1">
+                                {[-100, -10, -1].map(amt => (
+                                  <button
+                                    key={amt}
+                                    type="button"
+                                    onClick={() => {
+                                      const cur = parseInt(editingPendingWork.qty) || 0;
+                                      const next = Math.max(0, cur + amt);
+                                      setEditingPendingWork({ ...editingPendingWork, qty: next });
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-black bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg transition-colors cursor-pointer active:scale-95 shadow-2xs"
+                                  >
+                                    {amt}
+                                  </button>
+                                ))}
+                              </div>
+                              <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest hidden sm:inline">
+                                Adjust
+                              </span>
+                              <div className="flex items-center gap-1">
+                                {[+1, +10, +100].map(amt => (
+                                  <button
+                                    key={amt}
+                                    type="button"
+                                    onClick={() => {
+                                      const cur = parseInt(editingPendingWork.qty) || 0;
+                                      setEditingPendingWork({ ...editingPendingWork, qty: cur + amt });
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-black bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg transition-colors cursor-pointer active:scale-95 shadow-2xs"
+                                  >
+                                    +{amt}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* Inventory Impact Banner */}
                             {(() => {
                               const orig = pendingWorks.find(w => w.id === editingPendingWork.id);
                               if (!orig) return null;
@@ -7519,20 +7762,22 @@ export default function App() {
                               const diff = origQty - curQty;
                               if (diff > 0) {
                                 return (
-                                  <p className="text-[11px] font-bold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200/60 mt-1">
-                                    ↑ Restores +{diff} units to Main Inventory
-                                  </p>
+                                  <div className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-xl border border-emerald-200/80 flex items-center justify-between">
+                                    <span>↑ Restores +{diff} {editingPendingWork.unit || 'units'} to Main Inventory</span>
+                                    <span className="text-[10px] font-black bg-emerald-100 px-2 py-0.5 rounded-md">Restoring</span>
+                                  </div>
                                 );
                               } else if (diff < 0) {
                                 return (
-                                  <p className="text-[11px] font-bold text-amber-600 bg-amber-50 px-2.5 py-1 rounded-lg border border-amber-200/60 mt-1">
-                                    ↓ Deducts {Math.abs(diff)} units from Main Inventory
-                                  </p>
+                                  <div className="text-[11px] font-bold text-amber-700 bg-amber-50 px-3 py-1.5 rounded-xl border border-amber-200/80 flex items-center justify-between">
+                                    <span>↓ Deducts {Math.abs(diff)} {editingPendingWork.unit || 'units'} from Main Inventory</span>
+                                    <span className="text-[10px] font-black bg-amber-100 px-2 py-0.5 rounded-md">Deducting</span>
+                                  </div>
                                 );
                               }
                               return (
-                                <p className="text-[10px] font-medium text-slate-400 mt-1">
-                                  Current stock matches main inventory
+                                <p className="text-[10px] font-medium text-slate-500 mt-0.5 text-center">
+                                  ✓ Quantity matches original recorded balance
                                 </p>
                               );
                             })()}
@@ -9723,7 +9968,7 @@ export default function App() {
               >
                 <div className="px-8 py-5 bg-[#dc2626] flex items-center justify-between">
                   <h3 className="text-xl font-bold text-white tracking-tight">
-                    STOCK OUT - {stockOutItem.item?.size || stockOutItem.formData?.cuttingSize || ''} {stockOutItem.item?.gsm ? `(${stockOutItem.item.gsm})` : ''}
+                    STOCK OUT - {stockOutItem.item?.size || stockOutItem.formData?.cuttingSize || ''} {stockOutItem.item?.gsm ? `(${String(stockOutItem.item.gsm).replace(/GSM/i, '').trim()})` : ''}
                   </h3>
                   <button onClick={() => setStockOutItem(null)} className="text-white/80 hover:text-white transition-colors cursor-pointer">
                     <X size={24} />
@@ -9818,12 +10063,13 @@ export default function App() {
                       <label className="text-sm font-semibold text-slate-600">Quantity (Out)</label>
                       <input 
                         type="number" 
+                        step="any"
                         value={stockOutItem.formData.quantity || ''}
                         onChange={(e) => setStockOutItem({
                           ...stockOutItem,
                           formData: { ...stockOutItem.formData, quantity: e.target.value }
                         })}
-                        className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-bold"
+                        className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                       />
                     </div>
                   </div>
@@ -10016,7 +10262,7 @@ export default function App() {
                       type="button"
                       disabled={isProcessingStockOut}
                       onClick={handleConfirmStockOut}
-                      className="flex items-center gap-2 bg-[#dc2626] text-white px-8 py-3 rounded-2xl text-sm font-bold hover:bg-rose-700 transition-all shadow-lg shadow-rose-500/20 cursor-pointer disabled:opacity-50"
+                      className="flex items-center gap-2 bg-[#dc2626] text-white px-8 py-3.5 rounded-2xl text-sm font-bold hover:bg-rose-700 transition-all shadow-lg shadow-rose-500/20 cursor-pointer disabled:opacity-50"
                     >
                       {isProcessingStockOut ? (
                         <>
