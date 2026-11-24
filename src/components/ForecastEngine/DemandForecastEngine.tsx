@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { 
   ChevronRight, 
   FileText, 
@@ -17,8 +17,10 @@ import {
   AlertTriangle, 
   CheckCircle2, 
   Layers, 
-  Calendar
+  Calendar,
+  Activity
 } from 'lucide-react';
+import { ConsumptionTrendD3Chart } from './ConsumptionTrendD3Chart';
 import { 
   BarChart, 
   Bar, 
@@ -609,18 +611,20 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
   forecastYear,
   setForecastYear,
 }) => {
+  const [forecastSubTab, setForecastSubTab] = useState<'overview' | 'velocity30d'>('overview');
+
   const processedAnalytics = useMemo(() => {
     return calculateForecastAnalytics(stockOutLogs, inventory, forecastMonth, forecastYear);
   }, [stockOutLogs, inventory, forecastMonth, forecastYear]);
 
   return (
-    <div className="space-y-8 pb-12 font-sans bg-slate-50/40">
+    <div className="space-y-6 pb-12 font-sans bg-slate-50/40">
       {/* Top Toolbar */}
       <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
         <div className="flex items-center gap-4">
           <button 
             onClick={() => setActiveTab('Dashboard')}
-            className="p-2.5 hover:bg-slate-100 rounded-2xl border border-slate-200/80 transition-colors text-slate-700"
+            className="p-2.5 hover:bg-slate-100 rounded-2xl border border-slate-200/80 transition-colors text-slate-700 cursor-pointer"
             title="Back to Dashboard"
           >
             <ChevronRight className="rotate-180" size={22} />
@@ -630,57 +634,59 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
               FORECAST ENGINE
             </h1>
             <p className="text-xs font-bold text-[#0ea5e9] uppercase tracking-widest">
-              ANALYTICS & REQUIREMENTS
+              ANALYTICS &amp; REQUIREMENTS
             </p>
           </div>
         </div>
 
         {/* Filters and Action Buttons */}
         <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto justify-between lg:justify-end">
-          <div className="flex items-center gap-3 bg-slate-50 border border-slate-200 px-4 py-2 rounded-2xl">
-            <div className="flex items-center gap-2">
-              <Calendar size={14} className="text-slate-400" />
-              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Month:</span>
-              <select 
-                value={forecastMonth} 
-                onChange={(e) => setForecastMonth(e.target.value)}
-                className="bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#0ea5e9]/30"
-              >
-                <option value="All">All Months</option>
-                {FORECAST_MONTH_NAMES.map(m => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
-              </select>
-            </div>
+          {forecastSubTab === 'overview' && (
+            <div className="flex items-center gap-3 bg-slate-50 border border-slate-200 px-4 py-2 rounded-2xl">
+              <div className="flex items-center gap-2">
+                <Calendar size={14} className="text-slate-400" />
+                <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Month:</span>
+                <select 
+                  value={forecastMonth} 
+                  onChange={(e) => setForecastMonth(e.target.value)}
+                  className="bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#0ea5e9]/30"
+                >
+                  <option value="All">All Months</option>
+                  {FORECAST_MONTH_NAMES.map(m => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </div>
 
-            <div className="h-4 w-px bg-slate-300" />
+              <div className="h-4 w-px bg-slate-300" />
 
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Year:</span>
-              <select 
-                value={forecastYear} 
-                onChange={(e) => setForecastYear(e.target.value)}
-                className="bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#0ea5e9]/30"
-              >
-                <option value="All">All Years</option>
-                <option value="2024">2024</option>
-                <option value="2025">2025</option>
-                <option value="2026">2026</option>
-                <option value="2027">2027</option>
-              </select>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Year:</span>
+                <select 
+                  value={forecastYear} 
+                  onChange={(e) => setForecastYear(e.target.value)}
+                  className="bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#0ea5e9]/30"
+                >
+                  <option value="All">All Years</option>
+                  <option value="2024">2024</option>
+                  <option value="2025">2025</option>
+                  <option value="2026">2026</option>
+                  <option value="2027">2027</option>
+                </select>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="flex items-center gap-2">
             <button 
               onClick={() => exportForecastEngineToPDF(stockOutLogs, inventory, forecastMonth, forecastYear)}
-              className="flex items-center gap-2 bg-rose-600 text-white px-5 py-2.5 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-rose-700 transition-all shadow-sm active:scale-95"
+              className="flex items-center gap-2 bg-rose-600 text-white px-5 py-2.5 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-rose-700 transition-all shadow-sm active:scale-95 cursor-pointer"
             >
               <FileText size={16} /> PDF
             </button>
             <button 
               onClick={() => exportForecastEngineToXLSX(stockOutLogs, inventory, forecastMonth, forecastYear)}
-              className="flex items-center gap-2 bg-[#0ea5e9] text-white px-5 py-2.5 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-[#0284c7] transition-all shadow-sm active:scale-95"
+              className="flex items-center gap-2 bg-[#0ea5e9] text-white px-5 py-2.5 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-[#0284c7] transition-all shadow-sm active:scale-95 cursor-pointer"
             >
               <FileSpreadsheet size={16} /> EXCEL
             </button>
@@ -688,6 +694,40 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
         </div>
       </div>
 
+      {/* Sub-Navigation Tabs inside Demand Forecast */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+          <button
+            type="button"
+            onClick={() => setForecastSubTab('overview')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              forecastSubTab === 'overview'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <BarChart2 size={15} />
+            Forecast &amp; Consumption Overview
+          </button>
+          <button
+            type="button"
+            onClick={() => setForecastSubTab('velocity30d')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              forecastSubTab === 'velocity30d'
+                ? 'bg-white text-rose-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Activity size={15} />
+            30-Day Velocity Trends
+          </button>
+        </div>
+      </div>
+
+      {forecastSubTab === 'velocity30d' ? (
+        <ConsumptionTrendD3Chart stockOutLogs={stockOutLogs} inventory={inventory} />
+      ) : (
+        <div className="space-y-8">
       {/* Top 4 KPI Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         {/* Card 1: Consumption GSM 280 */}
@@ -898,8 +938,8 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      processedAnalytics.sectionA.map((row) => (
-                        <tr key={row.size} className="hover:bg-rose-50/30 transition-colors">
+                      processedAnalytics.sectionA.map((row, idx) => (
+                        <tr key={row.size ? `${row.size}-${row.gsm || ''}-${idx}` : `secA_${idx}`} className="hover:bg-rose-50/30 transition-colors">
                           <td className="py-3 px-3 text-center font-black">
                             <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-black ${
                               row.rank === 1 
@@ -1056,8 +1096,8 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      processedAnalytics.sectionB.map((row) => (
-                        <tr key={row.size} className="hover:bg-rose-50/30 transition-colors">
+                      processedAnalytics.sectionB.map((row, idx) => (
+                        <tr key={row.size ? `${row.size}-${row.gsm || ''}-${idx}` : `secB_${idx}`} className="hover:bg-rose-50/30 transition-colors">
                           <td className="py-3 px-3 text-center font-black">
                             <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-black ${
                               row.rank === 1 
@@ -1228,8 +1268,8 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      processedAnalytics.sectionC.map((row) => (
-                        <tr key={row.size} className="hover:bg-blue-50/20 transition-colors">
+                      processedAnalytics.sectionC.map((row, idx) => (
+                        <tr key={row.size ? `${row.size}-${row.gsm || ''}-${idx}` : `secC_${idx}`} className="hover:bg-blue-50/20 transition-colors">
                           <td className="py-3 px-3 text-center font-black">
                             <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-black ${
                               row.rank === 1 
@@ -1364,8 +1404,8 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      processedAnalytics.sectionD.map((row) => (
-                        <tr key={row.size} className="hover:bg-blue-50/20 transition-colors">
+                      processedAnalytics.sectionD.map((row, idx) => (
+                        <tr key={row.size ? `${row.size}-${row.gsm || ''}-${idx}` : `secD_${idx}`} className="hover:bg-blue-50/20 transition-colors">
                           <td className="py-3 px-3 text-center font-black">
                             <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-black ${
                               row.rank === 1 
@@ -1408,6 +1448,8 @@ export const DemandForecastEngine: React.FC<DemandForecastEngineProps> = ({
           </div>
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 };

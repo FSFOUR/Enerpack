@@ -187,12 +187,46 @@
         "remarks": { "type": "string", "description": "Remarks" }
       },
       "required": ["itemKey"]
+    },
+    "Brand": {
+      "title": "Brand",
+      "description": "A saved company or brand name for auto-filling and suggestions.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Normalized uppercase brand or company name" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last used/saved timestamp" }
+      },
+      "required": ["name"]
+    },
+    "ItemPreset": {
+      "title": "ItemPreset",
+      "description": "Saved autofill preset associated with an item code.",
+      "type": "object",
+      "properties": {
+        "itemCode": { "type": "string", "description": "Normalized uppercase item code" },
+        "company": { "type": "string", "description": "Associated brand or company name" },
+        "workName": { "type": "string", "description": "Work name" },
+        "unit": { "type": "string", "description": "Unit of measure" },
+        "cutSize": { "type": "string", "description": "Cutting size" },
+        "priority": { "type": "string", "description": "Priority level" },
+        "remarks": { "type": "string", "description": "Default remarks" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
+      },
+      "required": ["itemCode"]
     }
   },
   "firestore": {
     "/reorderDrafts/{draftId}": {
       "schema": "ReorderDraft",
       "description": "Drafts for reorder alerts."
+    },
+    "/brands/{brandId}": {
+      "schema": "Brand",
+      "description": "Collection of saved brand and company names for auto-fill."
+    },
+    "/itemPresets/{itemCodeId}": {
+      "schema": "ItemPreset",
+      "description": "Collection of saved item code presets for auto-filling brand and work details."
     },
     "/staffs/{staffId}": {
       "schema": "Staff",

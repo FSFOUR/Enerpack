@@ -377,9 +377,12 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
     const extractedRealStocks = currentUseExternal ? [] : extractStockFromInventory(inventory);
     const allRealInventoryStocks: StockInputItem[] = [...extractedRealStocks];
     if (!currentUseExternal && allRealInventoryStocks.length < 5) {
-      fallbackRealStocks.forEach(fb => {
+      fallbackRealStocks.forEach((fb, fbIdx) => {
         if (!allRealInventoryStocks.some(e => e.name === fb.name || (e.width === fb.width && e.length === fb.length))) {
-          allRealInventoryStocks.push(fb);
+          allRealInventoryStocks.push({
+            ...fb,
+            id: `FB-${String(fbIdx + 1).padStart(3, '0')}`
+          });
         }
       });
     }
@@ -466,13 +469,19 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
       const kerfMm = convertToMm(k, kerfUnit);
       const edgeTrimMm = convertToMm(et, edgeTrimUnit);
 
-      // Separate candidate inventory stocks into Double Sizes and Single Sizes
-      const doubleInventoryStocks = candidateInventoryStocks.filter(stk => (
-        stk.sizeCategory === 'double' || isDoubleSizeItem(stk.name || '', stk.subTitle, stk.sectionTitle)
-      ));
-      const singleInventoryStocks = candidateInventoryStocks.filter(stk => (
-        stk.sizeCategory === 'single' || !isDoubleSizeItem(stk.name || '', stk.subTitle, stk.sectionTitle)
-      ));
+      // Separate candidate inventory stocks into Double Sizes and Single Sizes (mutually exclusive)
+      const doubleInventoryStocks: typeof candidateInventoryStocks = [];
+      const singleInventoryStocks: typeof candidateInventoryStocks = [];
+      candidateInventoryStocks.forEach(stk => {
+        const isDouble = stk.sizeCategory
+          ? stk.sizeCategory === 'double'
+          : isDoubleSizeItem(stk.name || '', stk.subTitle, stk.sectionTitle);
+        if (isDouble) {
+          doubleInventoryStocks.push(stk);
+        } else {
+          singleInventoryStocks.push(stk);
+        }
+      });
 
       // Normalize Double Stocks
       const normalizedDoubleStocks: NormalizedStock[] = doubleInventoryStocks.map(stk => ({
@@ -1577,7 +1586,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {fiveStocks.map((stk, sIdx) => (
                   <div
-                    key={stk.id}
+                    key={`five-stk-${stk.id}-${sIdx}`}
                     className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-50 border border-slate-200/80 hover:border-slate-300 transition-colors"
                   >
                     <span className="text-[10px] font-bold text-slate-600 shrink-0 w-12 truncate">
@@ -1751,7 +1760,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
 
                   return (
                     <button
-                      key={sol.stockId}
+                      key={sol.stockId ? `${sol.stockId}-${idx}` : `top6_${idx}`}
                       type="button"
                       onClick={() => {
                         const targetIdx = solutions.findIndex(s => s.stockId === sol.stockId);
@@ -1916,7 +1925,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
 
                     return (
                       <div
-                        key={sol.stockId}
+                        key={sol.stockId ? `${sol.stockId}-list-${idx}` : `list_${idx}`}
                         onClick={() => {
                           const targetIdx = solutions.findIndex(s => s.stockId === sol.stockId);
                           if (targetIdx >= 0) setSelectedSolutionIndex(targetIdx);
@@ -1998,7 +2007,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {stockList.map((stk, idx) => (
-                        <tr key={stk.id} className="hover:bg-slate-50/60 transition-colors">
+                        <tr key={stk.id ? `${stk.id}-${idx}` : `stk_${idx}`} className="hover:bg-slate-50/60 transition-colors">
                           <td className="py-2 px-3 font-bold text-slate-900">
                             <div className="flex items-center gap-1.5">
                               {stk.isInventoryItem ? (
@@ -2491,7 +2500,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
                     {top10SectionSolutions.map((s, idx) => {
                       const isExpanded = expandedDetailsId === s.stockId;
                       return (
-                        <React.Fragment key={s.stockId}>
+                        <React.Fragment key={s.stockId ? `${s.stockId}-${idx}` : `sec10_${idx}`}>
                           <tr 
                             onClick={() => setExpandedDetailsId(isExpanded ? null : s.stockId)}
                             className={`cursor-pointer hover:bg-slate-50/80 transition-colors ${
@@ -2697,7 +2706,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
 
                   return (
                     <div
-                      key={`mob-${s.stockId}`}
+                      key={s.stockId ? `mob-${s.stockId}-${idx}` : `mob_${idx}`}
                       className={`rounded-2xl border transition-all duration-200 overflow-hidden ${
                         isExpanded
                           ? 'bg-blue-50/30 border-blue-400 shadow-sm ring-1 ring-blue-500/20'
@@ -2976,9 +2985,9 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
               </div>
 
               <div className="space-y-3 pt-2">
-                {activeSolution.cuttingSequence.map((step) => (
+                {activeSolution.cuttingSequence.map((step, idx) => (
                   <div 
-                    key={step.cutNumber}
+                    key={`cut-${step.cutNumber}-${idx}`}
                     className="flex items-start gap-4 p-4 rounded-2xl border border-slate-100 bg-slate-50/50 hover:bg-blue-50/40 hover:border-blue-200 transition-colors"
                   >
                     <div className="w-8 h-8 rounded-xl bg-[#0f2a43] text-white flex items-center justify-center font-bold text-xs shrink-0">
@@ -3225,7 +3234,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
                     const isRank1 = idx === 0;
                     return (
                       <div
-                        key={sol.stockId}
+                        key={sol.stockId ? `real-top5-${sol.stockId}-${idx}` : `real-top5-${idx}`}
                         className={`rounded-3xl border p-5 flex flex-col justify-between transition-all relative overflow-hidden bg-white shadow-sm hover:shadow-md ${
                           isRank1 
                             ? 'border-emerald-300 ring-2 ring-emerald-500/20 bg-gradient-to-b from-emerald-50/30 to-white' 
@@ -3434,7 +3443,7 @@ export const MasterStockCombiner: React.FC<MasterStockCombinerProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {filteredRealInventorySolutions.map((sol, idx) => (
                       <tr 
-                        key={sol.stockId}
+                        key={sol.stockId ? `real-row-${sol.stockId}-${idx}` : `real-row-${idx}`}
                         className={`hover:bg-blue-50/40 transition-colors ${
                           idx < 5 && sol.isFeasible ? 'bg-emerald-50/20' : ''
                         }`}

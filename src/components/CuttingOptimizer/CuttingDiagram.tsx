@@ -191,11 +191,11 @@ export const CuttingDiagram: React.FC<CuttingDiagramProps> = ({
               ))}
 
               {/* 3. Finished Pieces */}
-              {solution.pieces.map((piece) => {
+              {solution.pieces.map((piece, idx) => {
                 const isHovered = activePiece === piece.id;
                 return (
                   <g 
-                    key={`piece-${piece.id}`}
+                    key={`piece-${piece.id}-${idx}`}
                     onMouseEnter={() => setActivePiece(piece.id)}
                     onMouseLeave={() => setActivePiece(null)}
                     className="cursor-pointer transition-all duration-150"

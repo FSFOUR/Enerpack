@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useDeferredValue, useCallback } from 'react';
 import { LoginPage } from './components/LoginPage';
 import { MasterStockCombiner } from './components/CuttingOptimizer/MasterStockCombiner';
 import { 
@@ -107,7 +107,13 @@ import {
   getDocs,
   where,
   getDoc,
-  runTransaction
+  runTransaction,
+  limit,
+  startAfter,
+  getCountFromServer,
+  writeBatch,
+  type QueryDocumentSnapshot,
+  type DocumentData
 } from 'firebase/firestore';
 import { 
   getAuth, 
@@ -161,18 +167,114 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+const roundQty = (n: number) => Math.round((Number(n) || 0) * 10000) / 10000;
+const parseQty = (v: any) => roundQty(parseFloat(String(v ?? '')) || 0);
+const formatDisplayQty = (v: any) => {
+  if (v === '' || v === null || v === undefined) return v;
+  const n = Number(v);
+  return Number.isFinite(n) ? roundQty(n) : v;
+};
+const formatLogDate = (dateStr: string) => {
+  if (!dateStr) return '';
+  const [year, month, day] = String(dateStr).split('-');
+  if (!year || !month || !day) return dateStr;
+  return `${day}-${month}-${year}`;
+};
+
+const normalizeInventorySize = (rawSize: any) => {
+  return String(rawSize ?? '')
+    .trim()
+    .replace(/\s*[x×X*]\s*/g, '*')
+    .replace(/\s+/g, '');
+};
+
+const normalizeInventoryGsm = (rawGsm: any) => {
+  return String(rawGsm ?? '')
+    .toUpperCase()
+    .replace(/GSM/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+};
+
+const normalizeSkuKey = (size: any, gsm: any) => {
+  return `${normalizeInventorySize(size).toLowerCase()}__${normalizeInventoryGsm(gsm).toLowerCase()}`;
+};
+
+const resolveInventoryPlacement = (rawSize: any, rawGsm: any, preferredSection?: string) => {
+  const cleanSize = normalizeInventorySize(rawSize);
+  const cleanGsm = normalizeInventoryGsm(rawGsm);
+  const isDouble = cleanSize.includes('*');
+
+  if (cleanGsm === '280') {
+    return {
+      size: cleanSize,
+      gsm: cleanGsm,
+      sectionTitle: '280 GSM SECTION',
+      subSectionTitle: isDouble ? 'DOUBLE SIZE' : 'SINGLE SIZE',
+    };
+  }
+  if (cleanGsm === '250' || cleanGsm === '230') {
+    return {
+      size: cleanSize,
+      gsm: cleanGsm,
+      sectionTitle: '250 & 230 GSM SECTION',
+      subSectionTitle: cleanGsm === '250'
+        ? (isDouble ? '250 DOUBLE' : '250 SINGLE')
+        : (isDouble ? '230 DOUBLE' : '230 SINGLE'),
+    };
+  }
+  if (cleanGsm === '200') {
+    return {
+      size: cleanSize,
+      gsm: cleanGsm,
+      sectionTitle: '200 GSM SECTION',
+      subSectionTitle: isDouble ? 'DOUBLE SIZE' : 'SINGLE SIZE',
+    };
+  }
+  if (cleanGsm === '140GYT' || cleanGsm === '130') {
+    return {
+      size: cleanSize,
+      gsm: cleanGsm,
+      sectionTitle: '140 GYT, 130 GSM SECTION',
+      subSectionTitle: cleanGsm === '140GYT' ? '140 GYT' : '130',
+    };
+  }
+  if (cleanGsm === '150' || cleanGsm === '100') {
+    return {
+      size: cleanSize,
+      gsm: cleanGsm,
+      sectionTitle: '150, 100 GSM SECTION',
+      subSectionTitle: cleanGsm === '150' ? '150' : '100',
+    };
+  }
+
+  const fallbackSection = preferredSection && preferredSection !== 'AUTO'
+    ? preferredSection
+    : `${cleanGsm || 'OTHER'} GSM SECTION`;
+
+  return {
+    size: cleanSize,
+    gsm: cleanGsm,
+    sectionTitle: fallbackSection,
+    subSectionTitle: isDouble ? 'DOUBLE SIZE' : 'SINGLE SIZE',
+  };
+};
+
 const sortSizes = (a: string, b: string) => {
   const parseSize = (s: string) => {
-    if (typeof s !== 'string') return [0, 0];
-    if (s.includes('*')) {
-      return s.split('*').map(v => parseFloat(v) || 0);
+    const norm = normalizeInventorySize(s);
+    if (!norm) return [0, 0];
+    if (norm.includes('*')) {
+      const [w, h] = norm.split('*');
+      return [parseFloat(w) || 0, parseFloat(h) || 0];
     }
-    return [parseFloat(s) || 0, 0];
+    return [parseFloat(norm) || 0, 0];
   };
   const [a1, a2] = parseSize(a);
   const [b1, b2] = parseSize(b);
   if (a1 !== b1) return a1 - b1;
-  return a2 - b2;
+  if (a2 !== b2) return a2 - b2;
+  return normalizeInventorySize(a).localeCompare(normalizeInventorySize(b));
 };
 
 // --- Mock Data ---
@@ -1117,6 +1219,8 @@ const InventoryRow = ({
   item, 
   sectionTitle, 
   subTitle, 
+  trend,
+  prevMonthLabel,
   onIncrement, 
   onDecrement, 
   onEdit, 
@@ -1126,75 +1230,117 @@ const InventoryRow = ({
   item: any, 
   sectionTitle: string, 
   subTitle: string,
+  trend?: { prevMonthEnd: number; delta: number },
+  prevMonthLabel?: string,
   onIncrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
   onDecrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
   onEdit: (st: string, sbt: string, item: any) => void,
   onDelete: (st: string, sbt: string, sz: string, gsm: string, id: string) => void,
   isAdmin: boolean
-}) => (
-  <>
-    <td className={cn(
-      "px-4 py-2 border-l border-r border-slate-400 text-center font-black text-[10px] lg:text-sm whitespace-nowrap",
-      item.isLow && "bg-rose-50/50"
-    )}>{item.size}</td>
-    <td className={cn(
-      "px-4 py-2 border-r border-slate-400 text-center text-slate-400 text-[10px] lg:text-sm whitespace-nowrap",
-      item.isLow && "bg-rose-50/50"
-    )}>{item.gsm}</td>
-    <td className={cn(
-      "px-4 py-2 border-r border-slate-400 text-center text-[10px] lg:text-sm font-bold whitespace-nowrap",
-      item.isLow ? "text-rose-500 bg-rose-50/50" : "text-slate-900"
-    )}>
-      <div className="flex items-center justify-center gap-1">
-        {item.stock} {item.isLow && <AlertCircle size={10} />}
-      </div>
-    </td>
-    <td className={cn(
-      "px-4 py-2 border-r border-slate-400 whitespace-nowrap",
-      item.isLow && "bg-rose-50/50"
-    )}>
-      {isAdmin ? (
-        <div className="flex items-center justify-center gap-1">
-          <button 
-            onClick={() => onIncrement(sectionTitle, subTitle, item.size, item.gsm, item)}
-            className="p-1 border border-emerald-200 text-emerald-600 rounded hover:bg-emerald-50 cursor-pointer"
-            title="Stock In (+)"
-          >
-            <Plus size={10} />
-          </button>
-          <button 
-            onClick={() => onDecrement(sectionTitle, subTitle, item.size, item.gsm, item)}
-            className="p-1 border border-rose-200 text-rose-600 rounded hover:bg-rose-50 cursor-pointer"
-            title="Stock Out (-)"
-          >
-            <Minus size={10} />
-          </button>
-          <button 
-            onClick={() => onEdit(sectionTitle, subTitle, item)}
-            className="p-1 border border-blue-200 text-blue-600 rounded hover:bg-blue-50 cursor-pointer"
-            title="Edit item"
-          >
-            <Edit2 size={10} />
-          </button>
-          <button 
-            onClick={() => onDelete(sectionTitle, subTitle, item.size, item.gsm, item.id)}
-            className="p-1 border border-slate-400 text-slate-400 rounded hover:bg-slate-50 cursor-pointer"
-            title="Delete item"
-          >
-            <Trash2 size={10} />
-          </button>
+}) => {
+  const trendDelta = trend?.delta ?? 0;
+  const hasTrendUp = trendDelta > 0;
+  const hasTrendDown = trendDelta < 0;
+  const trendTitle = trend && trendDelta !== 0
+    ? `${hasTrendUp ? 'Up' : 'Down'} ${hasTrendUp ? '+' : ''}${formatDisplayQty(trendDelta)} vs ${prevMonthLabel || 'last month'} end (${formatDisplayQty(trend.prevMonthEnd)})`
+    : undefined;
+
+  return (
+    <>
+      <td className={cn(
+        "px-4 py-2 border-l border-r border-slate-400 text-center font-black text-[10px] lg:text-sm whitespace-nowrap tabular-nums",
+        item.isLow && "bg-rose-50/50"
+      )}>{item.size}</td>
+      <td className={cn(
+        "px-4 py-2 border-r border-slate-400 text-center text-slate-400 text-[10px] lg:text-sm whitespace-nowrap tabular-nums",
+        item.isLow && "bg-rose-50/50"
+      )}>{item.gsm}</td>
+      <td className={cn(
+        "px-4 py-2 border-r border-slate-400 text-center text-[10px] lg:text-sm font-bold whitespace-nowrap tabular-nums",
+        item.isLow ? "text-rose-500 bg-rose-50/50" : "text-slate-900"
+      )}>
+        <div className="flex items-center justify-center gap-1" title={trendTitle}>
+          <span>{formatDisplayQty(item.stock)}</span>
+          {hasTrendUp && (
+            <span
+              className="inline-flex items-center text-emerald-600 shrink-0"
+              title={trendTitle}
+              aria-label={`Stock up by ${formatDisplayQty(trendDelta)} compared to ${prevMonthLabel || 'last month'} ending stock`}
+            >
+              <ArrowUp size={11} strokeWidth={2.75} />
+            </span>
+          )}
+          {hasTrendDown && (
+            <span
+              className="inline-flex items-center text-rose-500 shrink-0"
+              title={trendTitle}
+              aria-label={`Stock down by ${formatDisplayQty(Math.abs(trendDelta))} compared to ${prevMonthLabel || 'last month'} ending stock`}
+            >
+              <ArrowDown size={11} strokeWidth={2.75} />
+            </span>
+          )}
+          {item.isLow && <AlertCircle size={10} className="shrink-0" />}
         </div>
-      ) : (
-        <div className="flex items-center justify-center">
-          <span className="text-[8px] font-black text-slate-300 uppercase tracking-widest">READ ONLY</span>
-        </div>
-      )}
-    </td>
-  </>
-);
+      </td>
+      <td className={cn(
+        "px-4 py-2 border-r border-slate-400 whitespace-nowrap",
+        item.isLow && "bg-rose-50/50"
+      )}>
+        {isAdmin ? (
+          <div className="flex items-center justify-center gap-1">
+            <button 
+              onClick={() => onIncrement(sectionTitle, subTitle, item.size, item.gsm, item)}
+              className="p-1 border border-emerald-200 text-emerald-600 rounded hover:bg-emerald-50 cursor-pointer"
+              title="Stock In (+)"
+            >
+              <Plus size={10} />
+            </button>
+            <button 
+              onClick={() => onDecrement(sectionTitle, subTitle, item.size, item.gsm, item)}
+              className="p-1 border border-rose-200 text-rose-600 rounded hover:bg-rose-50 cursor-pointer"
+              title="Stock Out (-)"
+            >
+              <Minus size={10} />
+            </button>
+            <button 
+              onClick={() => onEdit(sectionTitle, subTitle, item)}
+              className="p-1 border border-blue-200 text-blue-600 rounded hover:bg-blue-50 cursor-pointer"
+              title="Edit item"
+            >
+              <Edit2 size={10} />
+            </button>
+            <button 
+              onClick={() => onDelete(sectionTitle, subTitle, item.size, item.gsm, item.id)}
+              className="p-1 border border-slate-400 text-slate-400 rounded hover:bg-slate-50 cursor-pointer"
+              title="Delete item"
+            >
+              <Trash2 size={10} />
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-center">
+            <span className="text-[8px] font-black text-slate-300 uppercase tracking-widest">READ ONLY</span>
+          </div>
+        )}
+      </td>
+    </>
+  );
+};
+
+const sortItemsSerially = (items: any[]) => {
+  const singles = items
+    .filter(item => !normalizeInventorySize(item.size).includes('*'))
+    .sort((a, b) => sortSizes(a.size, b.size));
+  const doubles = items
+    .filter(item => normalizeInventorySize(item.size).includes('*'))
+    .sort((a, b) => sortSizes(a.size, b.size));
+  return [...singles, ...doubles];
+};
 
 const InventoryTableSection = ({ 
   section,
+  trendMap,
+  prevMonthLabel,
   onIncrement,
   onDecrement,
   onEdit,
@@ -1202,6 +1348,8 @@ const InventoryTableSection = ({
   canEdit
 }: { 
   section: any,
+  trendMap?: Record<string, { prevMonthEnd: number; delta: number }>,
+  prevMonthLabel?: string,
   onIncrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
   onDecrement: (st: string, sbt: string, sz: string, gsm?: string, item?: any) => void,
   onEdit: (st: string, sbt: string, item: any) => void,
@@ -1213,68 +1361,88 @@ const InventoryTableSection = ({
   let maxRows = 0;
   let allItems: any[] = [];
 
-  if (section.title === "280 GSM SECTION") {
-    section.subSections.forEach((sub: any) => {
-      sub.items.forEach((item: any) => allItems.push({ ...item, subTitle: sub.title }));
+  const isSingleGsmSection =
+    section.title === "280 GSM SECTION" ||
+    section.title === "200 GSM SECTION" ||
+    (Array.isArray(section.subSections) &&
+      section.subSections.every((sub: any) => {
+        const t = String(sub.title || '').toUpperCase().trim();
+        return t === 'ALL SIZES' || t === 'SINGLE SIZE' || t === 'DOUBLE SIZE' || t === 'SINGLE SIZES' || t === 'DOUBLE SIZES';
+      }));
+
+  if (isSingleGsmSection) {
+    const rawItems: any[] = [];
+    (section.subSections || []).forEach((sub: any) => {
+      (sub.items || []).forEach((item: any) => rawItems.push({ ...item, subTitle: sub.title }));
     });
-    
-    const singleItems = allItems.filter(item => typeof item.size === 'string' && !item.size.includes('*')).sort((a, b) => sortSizes(a.size, b.size));
-    const doubleItems = allItems.filter(item => typeof item.size === 'string' && item.size.includes('*')).sort((a, b) => sortSizes(a.size, b.size));
-    
-    const allExpandedItems = [
-      { isHeader: true, title: 'SINGLE SIZES' },
-      ...singleItems,
-      { isHeader: true, title: 'DOUBLE SIZES' },
-      ...doubleItems
-    ];
-    
+
+    const singleItems = rawItems
+      .filter(item => !normalizeInventorySize(item.size).includes('*'))
+      .sort((a, b) => sortSizes(a.size, b.size));
+    const doubleItems = rawItems
+      .filter(item => normalizeInventorySize(item.size).includes('*'))
+      .sort((a, b) => sortSizes(a.size, b.size));
+
+    const allExpandedItems: any[] = [];
+    if (singleItems.length > 0) {
+      allExpandedItems.push({ isHeader: true, title: 'SINGLE SIZES' }, ...singleItems);
+    }
+    if (doubleItems.length > 0) {
+      allExpandedItems.push({ isHeader: true, title: 'DOUBLE SIZES' }, ...doubleItems);
+    }
+
     const targetSize = Math.ceil(allExpandedItems.length / 2);
-    
     leftCol = allExpandedItems.slice(0, targetSize);
     rightCol = allExpandedItems.slice(targetSize);
-    
-    // Ensure both columns have headers
+
     if (leftCol.length > 0 && !leftCol[0].isHeader) {
-        leftCol.unshift({ isHeader: true, title: 'SINGLE SIZES' });
+      const firstIsDouble = normalizeInventorySize(leftCol[0].size).includes('*');
+      leftCol.unshift({ isHeader: true, title: firstIsDouble ? 'DOUBLE SIZES' : 'SINGLE SIZES' });
     }
     if (rightCol.length > 0 && !rightCol[0].isHeader) {
-        const firstItem = rightCol[0];
-        const isDouble = firstItem.size && firstItem.size.includes('*');
-        const header = isDouble ? { isHeader: true, title: 'DOUBLE SIZES' } : { isHeader: true, title: 'SINGLE SIZES' };
-        if (!rightCol.some(item => item.isHeader && item.title === header.title)) {
-            rightCol.unshift(header);
-        }
+      const firstIsDouble = normalizeInventorySize(rightCol[0].size).includes('*');
+      const continuationTitle = firstIsDouble ? 'DOUBLE SIZES' : 'SINGLE SIZES';
+      rightCol.unshift({ isHeader: true, title: continuationTitle });
     }
-    
+
     maxRows = Math.max(leftCol.length, rightCol.length);
     allItems = allExpandedItems;
   } else if (section.title === "150, 100 GSM SECTION") {
-    section.subSections.forEach((sub: any) => {
-      const subItems = sub.items.map((item: any) => ({ ...item, subTitle: sub.title }));
-      if (sub.title === "150") {
-        leftCol.push({ isHeader: true, title: sub.title }, ...subItems);
-      } else if (sub.title === "100") {
-        rightCol.push({ isHeader: true, title: sub.title }, ...subItems);
+    const col150: any[] = [];
+    const col100: any[] = [];
+    (section.subSections || []).forEach((sub: any) => {
+      const sortedSubItems = sortItemsSerially(
+        (sub.items || []).map((item: any) => ({ ...item, subTitle: sub.title }))
+      );
+      if (String(sub.title).trim() === "150") {
+        col150.push(...sortedSubItems);
+      } else {
+        col100.push(...sortedSubItems);
       }
-    });                
+    });
+    if (col150.length > 0) leftCol.push({ isHeader: true, title: '150' }, ...col150);
+    if (col100.length > 0) rightCol.push({ isHeader: true, title: '100' }, ...col100);
     maxRows = Math.max(leftCol.length, rightCol.length);
     allItems = [...leftCol, ...rightCol];
   } else {
-    // Other sections get generic split
     if (section.subSections) {
       section.subSections.forEach((sub: any) => {
-        const excludedTitles = ["SINGLE SIZE"];
-        if (!excludedTitles.includes(sub.title)) {
-          allItems.push({ isHeader: true, title: sub.title });
+        const sortedSubItems = sortItemsSerially(
+          (sub.items || []).map((item: any) => ({ ...item, subTitle: sub.title }))
+        );
+        if (sortedSubItems.length > 0) {
+          allItems.push({ isHeader: true, title: sub.title }, ...sortedSubItems);
         }
-        sub.items.forEach((item: any) => allItems.push({ ...item, subTitle: sub.title }));
       });
     }
-  
+
     const half = Math.ceil(allItems.length / 2);
     leftCol = allItems.slice(0, half);
     rightCol = allItems.slice(half);
-    maxRows = half;
+    if (rightCol.length > 0 && !rightCol[0].isHeader && rightCol[0].subTitle) {
+      rightCol.unshift({ isHeader: true, title: rightCol[0].subTitle });
+    }
+    maxRows = Math.max(leftCol.length, rightCol.length);
   }
 
   return (
@@ -1312,6 +1480,8 @@ const InventoryTableSection = ({
                       item={leftCol[idx]} 
                       sectionTitle={section.title} 
                       subTitle={leftCol[idx].subTitle}
+                      trend={trendMap?.[normalizeSkuKey(leftCol[idx].size, leftCol[idx].gsm)]}
+                      prevMonthLabel={prevMonthLabel}
                       onIncrement={onIncrement}
                       onDecrement={onDecrement}
                       onEdit={onEdit}
@@ -1334,6 +1504,8 @@ const InventoryTableSection = ({
                       item={rightCol[idx]} 
                       sectionTitle={section.title} 
                       subTitle={rightCol[idx].subTitle}
+                      trend={trendMap?.[normalizeSkuKey(rightCol[idx].size, rightCol[idx].gsm)]}
+                      prevMonthLabel={prevMonthLabel}
                       onIncrement={onIncrement}
                       onDecrement={onDecrement}
                       onEdit={onEdit}
@@ -1361,7 +1533,7 @@ const InventoryTableSection = ({
           </thead>
           <tbody>
             {allItems.map((item, idx) => (
-              <tr key={item.isHeader ? `${section.title}-header-${item.title}` : `${section.title}-${item.size}-${item.gsm}-${idx}`} className="border-b border-slate-400 hover:bg-slate-50 transition-colors">
+              <tr key={`${section.title}-${item.isHeader ? `header-${item.title}` : `${item.size}-${item.gsm}`}-${idx}`} className="border-b border-slate-400 hover:bg-slate-50 transition-colors">
                 {item.isHeader ? (
                   <td colSpan={4} className="bg-[#0f2a43] py-1.5 px-4 text-center text-[10px] font-bold text-white uppercase tracking-widest border-l border-r border-slate-400">
                     {item.title}
@@ -1371,6 +1543,8 @@ const InventoryTableSection = ({
                     item={item} 
                     sectionTitle={section.title} 
                     subTitle={item.subTitle}
+                    trend={trendMap?.[normalizeSkuKey(item.size, item.gsm)]}
+                    prevMonthLabel={prevMonthLabel}
                     onIncrement={onIncrement}
                     onDecrement={onDecrement}
                     onEdit={onEdit}
@@ -1386,6 +1560,114 @@ const InventoryTableSection = ({
     </div>
   );
 };
+
+const StockOutLogRow = React.memo(({
+  log,
+  canEdit,
+  onEdit,
+  onDelete
+}: {
+  log: any;
+  canEdit: boolean;
+  onEdit: (log: any) => void;
+  onDelete: (log: any) => void;
+}) => (
+  <tr className="hover:bg-slate-50 transition-none h-[38px]">
+    <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[90px]">{log._fmtDate ?? formatLogDate(log.date)}</td>
+    <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[80px]">{log.size}</td>
+    <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[70px]">{log.gsm}</td>
+    <td className="px-1 py-1 text-[11px] font-bold text-rose-600 border-r border-slate-100 whitespace-nowrap w-[60px]">{formatDisplayQty(log.out)}</td>
+    <td className="px-1 py-1 text-[10px] font-bold text-slate-500 border-r border-slate-100 whitespace-nowrap w-[80px]">{log.unit}</td>
+    <td className="px-1 py-1 text-[10px] font-black text-slate-900 uppercase border-r border-slate-100 w-[90px]">{log.company}</td>
+    <td className="px-1 py-1 text-[10px] font-black text-blue-600 uppercase border-r border-slate-100 w-[90px]">{log.itemCode}</td>
+    <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 text-left">{log.workName}</td>
+    <td className="px-1 py-1 text-[11px] font-bold text-blue-600 border-r border-slate-100 whitespace-nowrap w-[80px]">{log.cutSize}</td>
+    <td className="px-1 py-1 text-[11px] font-bold text-blue-600 border-r border-slate-100 whitespace-nowrap w-[60px]">{formatDisplayQty(log.sheets)}</td>
+    <td className="px-1 py-1 border-r border-slate-100 whitespace-nowrap w-[90px]">
+      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-600">
+        {log.status}
+      </span>
+    </td>
+    <td className="px-1 py-1 text-[11px] font-bold text-emerald-600 border-r border-slate-100 whitespace-nowrap w-[100px]">{log._fmtDeliveryDate ?? formatLogDate(log.deliveryDate || log.date)}</td>
+    <td className="px-1 py-1 text-[10px] font-bold text-slate-900 border-r border-slate-100 w-[90px]">{log.vehicle}</td>
+    <td className="px-1 py-1 text-[10px] font-bold text-slate-900 border-r border-slate-100 w-[80px]">{log.location}</td>
+    <td className="px-1 py-1 text-[10px] text-slate-500 border-r border-slate-100 w-[120px]">{log.remarks === 'Stock Adjusted' ? '' : log.remarks}</td>
+    <td className="px-1 py-1 whitespace-nowrap">
+      {canEdit ? (
+        <div className="flex items-center justify-center gap-2">
+          <button
+            onClick={() => onEdit(log)}
+            className="p-1.5 text-slate-400 hover:bg-slate-100 rounded-lg border border-slate-200"
+            title="Edit"
+          >
+            <Edit2 size={14} />
+          </button>
+          <button
+            onClick={() => onDelete(log)}
+            className="p-1.5 text-rose-400 hover:bg-rose-50 rounded-lg border border-rose-200"
+            title="Delete"
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      ) : (
+        <span className="text-[8px] font-black text-slate-300 uppercase tracking-widest">READ ONLY</span>
+      )}
+    </td>
+  </tr>
+));
+
+const StockOutMobileCard = React.memo(({ log }: { log: any }) => (
+  <div className="p-6 space-y-4">
+    <div className="flex items-center justify-between">
+      <div className="text-xs font-bold text-slate-500">{log._fmtDate ?? formatLogDate(log.date)}</div>
+      <div className="text-sm font-black text-rose-600">-{formatDisplayQty(log.out)} <span className="text-[8px] uppercase">{log.unit}</span></div>
+    </div>
+
+    <div>
+      <div className="text-sm font-bold text-slate-900">{log.workName}</div>
+      <div className="flex items-center gap-2 flex-wrap">
+        {log.company && <span className="text-[10px] font-black text-slate-700 uppercase">{log.company}</span>}
+        {log.company && log.itemCode && <span className="text-slate-300">•</span>}
+        {log.itemCode && <span className="text-[10px] font-black text-blue-600 uppercase">{log.itemCode}</span>}
+      </div>
+    </div>
+
+    <div className="grid grid-cols-2 gap-4">
+      <div className="space-y-1">
+        <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Size / GSM</div>
+        <div className="text-xs font-bold text-slate-800">{log.size} / {log.gsm}</div>
+      </div>
+      <div className="space-y-1">
+        <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Delivery Date</div>
+        <div className="text-xs font-bold text-emerald-600">{log._fmtDeliveryDate ?? formatLogDate(log.deliveryDate || log.date)}</div>
+      </div>
+      <div className="space-y-1">
+        <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Vehicle</div>
+        <div className="text-xs font-bold text-slate-800 uppercase">{log.vehicle}</div>
+      </div>
+      <div className="space-y-1">
+        <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Location</div>
+        <div className="text-xs font-bold text-slate-800 uppercase">{log.location}</div>
+      </div>
+    </div>
+
+    <div className="flex items-center justify-between pt-2">
+      <span className="text-[10px] font-bold uppercase px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-600">
+        {log.status}
+      </span>
+      <div className="text-[10px] font-medium text-slate-500">
+        CS: {log.cutSize} | SH: {formatDisplayQty(log.sheets)}
+      </div>
+    </div>
+
+    {log.remarks && log.remarks !== 'Stock Adjusted' && (
+      <div className="p-3 bg-slate-50 rounded-xl text-[10px] text-slate-500 italic">
+        {log.remarks}
+      </div>
+    )}
+  </div>
+));
 
 const SidebarItem = ({ 
   icon: Icon, 
@@ -1750,6 +2032,7 @@ export default function App() {
   const [newSkuSize, setNewSkuSize] = useState('');
   const [newSkuGsm, setNewSkuGsm] = useState('280');
   const [newSkuStock, setNewSkuStock] = useState('0');
+  const [newSkuSection, setNewSkuSection] = useState('AUTO');
   const [searchQuery, setSearchQuery] = useState('');
   const [isLowStockOnly, setIsLowStockOnly] = useState(false);
   
@@ -1792,6 +2075,19 @@ export default function App() {
     remarks: ''
   });
   const [editingLog, setEditingLog] = useState<any | null>(null);
+  const [stockInPageLogs, setStockInPageLogs] = useState<any[]>([]);
+  const [stockInPageSize, setStockInPageSize] = useState<number>(50);
+  const [stockInCurrentPage, setStockInCurrentPage] = useState<number>(0);
+  const [stockInPageCursors, setStockInPageCursors] = useState<QueryDocumentSnapshot<DocumentData>[]>([]);
+  const [stockInLastDoc, setStockInLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [stockInHasNextPage, setStockInHasNextPage] = useState<boolean>(false);
+  const [stockInTotalCount, setStockInTotalCount] = useState<number | null>(null);
+  const [stockInPageLoading, setStockInPageLoading] = useState<boolean>(false);
+  const [stockInSearchPool, setStockInSearchPool] = useState<any[] | null>(null);
+  const [stockInSearchLimit, setStockInSearchLimit] = useState<number>(500);
+  const [stockInCountRefreshKey, setStockInCountRefreshKey] = useState<number>(0);
+  const deferredStockInSearch = useDeferredValue(searchLogQuery);
+  const deferredStockInFilters = useDeferredValue(logFilters);
 
   // Stock Out Logs State
   const [stockOutLogs, setStockOutLogs] = useState<any[]>([]);
@@ -1802,6 +2098,7 @@ export default function App() {
     gsm: '',
     out: '',
     unit: '',
+    company: '',
     itemCode: '',
     workName: '',
     cutSize: '',
@@ -1813,17 +2110,242 @@ export default function App() {
     remarks: ''
   });
   const [editingStockOutLog, setEditingStockOutLog] = useState<any | null>(null);
+  const [stockOutPageLogs, setStockOutPageLogs] = useState<any[]>([]);
+  const [stockOutPageSize, setStockOutPageSize] = useState<number>(50);
+  const [stockOutCurrentPage, setStockOutCurrentPage] = useState<number>(0);
+  const [stockOutPageCursors, setStockOutPageCursors] = useState<QueryDocumentSnapshot<DocumentData>[]>([]);
+  const [stockOutLastDoc, setStockOutLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [stockOutHasNextPage, setStockOutHasNextPage] = useState<boolean>(false);
+  const [stockOutTotalCount, setStockOutTotalCount] = useState<number | null>(null);
+  const [stockOutPageLoading, setStockOutPageLoading] = useState<boolean>(false);
+  const [stockOutSearchPool, setStockOutSearchPool] = useState<any[] | null>(null);
+  const [stockOutSearchLimit, setStockOutSearchLimit] = useState<number>(500);
+  const [stockOutCountRefreshKey, setStockOutCountRefreshKey] = useState<number>(0);
+  const [forecastStockOutLogs, setForecastStockOutLogs] = useState<any[]>([]);
+  const [monthStockAdjustments, setMonthStockAdjustments] = useState<any[]>([]);
+  const [monthStockInLogs, setMonthStockInLogs] = useState<any[]>([]);
+  const [monthStockOutLogs, setMonthStockOutLogs] = useState<any[]>([]);
+  const deferredStockOutSearch = useDeferredValue(searchStockOutLogQuery);
+  const deferredStockOutFilters = useDeferredValue(stockOutFilters);
   const [searchAlertsQuery, setSearchAlertsQuery] = useState('');
   const [reorderDrafts, setReorderDrafts] = useState<Record<string, any>>({});
   const [reorderHistory, setReorderHistory] = useState<any[]>([]);
   const [searchReorderHistoryQuery, setSearchReorderHistoryQuery] = useState('');
   const [searchForecastQuery, setSearchForecastQuery] = useState('');
   const [velocityMonth, setVelocityMonth] = useState('August');
+  const [dashboardLowStockTab, setDashboardLowStockTab] = useState<'280' | '200'>('280');
   const [velocityYear, setVelocityYear] = useState('2026');
   const [forecastMonth, setForecastMonth] = useState(() => new Date().toLocaleString('en-US', { month: 'long' }));
   const [forecastYear, setForecastYear] = useState(() => new Date().getFullYear().toString());
   const [forecastHorizon, setForecastHorizon] = useState<'30' | '60' | '90' | 'all'>('30');
   const [showCompanySuggestions, setShowCompanySuggestions] = useState(false);
+  const [showStockInCompanySuggestions, setShowStockInCompanySuggestions] = useState(false);
+  const [showDeliverCompanySuggestions, setShowDeliverCompanySuggestions] = useState(false);
+  const [showEditOutCompanySuggestions, setShowEditOutCompanySuggestions] = useState(false);
+  const [showEditPendingCompanySuggestions, setShowEditPendingCompanySuggestions] = useState(false);
+  const [isSyncingCompanies, setIsSyncingCompanies] = useState(false);
+  const syncedCompanyLogIdsRef = useRef<Set<string>>(new Set());
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission>(() => {
+    return 'Notification' in window ? Notification.permission : 'default';
+  });
+  const notifiedLowStockRef = useRef<Set<string>>(new Set());
+
+  const requestNotificationPermission = async () => {
+    if (!('Notification' in window)) {
+      toast.error('Browser notifications are not supported by your browser');
+      return;
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      setNotificationPermission(permission);
+      if (permission === 'granted') {
+        toast.success('Low stock browser notifications enabled!');
+        new Notification('Enerpack Notifications Enabled', {
+          body: 'You will receive browser alerts when inventory items fall below minimum threshold.',
+          icon: '/favicon.ico'
+        });
+      } else if (permission === 'denied') {
+        toast.error('Browser notifications were blocked. Please enable them in your browser settings.');
+      } else {
+        toast.info('Notification permission dismissed.');
+      }
+    } catch (error) {
+      console.error('Error requesting notification permission:', error);
+    }
+  };
+
+  useEffect(() => {
+    if (!('Notification' in window) || notificationPermission !== 'granted') return;
+    const lowItems: any[] = [];
+    inventory.forEach(sec => {
+      sec.subSections.forEach(sub => {
+        sub.items.forEach(item => {
+          if (item.isLow) {
+            lowItems.push(item);
+          }
+        });
+      });
+    });
+
+    lowItems.forEach(item => {
+      const key = `${item.size}-${item.gsm}`;
+      if (!notifiedLowStockRef.current.has(key)) {
+        notifiedLowStockRef.current.add(key);
+        try {
+          new Notification(`Low Stock Alert: ${item.size} (${item.gsm} GSM)`, {
+            body: `Stock is at ${item.stock} (Min: ${item.minQuantity || 500}). Master Admin reorder required!`,
+            icon: '/favicon.ico'
+          });
+        } catch {}
+      }
+    });
+
+    notifiedLowStockRef.current.forEach(key => {
+      const stillLow = lowItems.some(i => `${i.size}-${i.gsm}` === key);
+      if (!stillLow) {
+        notifiedLowStockRef.current.delete(key);
+      }
+    });
+  }, [inventory, notificationPermission]);
+  const [savedBrands, setSavedBrands] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('enerpack_saved_brands');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed)
+        ? Array.from(new Set(parsed.map((b: any) => String(b || '').trim().toUpperCase()).filter(Boolean))).sort()
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [savedItemPresets, setSavedItemPresets] = useState<Record<string, any>>(() => {
+    try {
+      const raw = localStorage.getItem('enerpack_item_presets');
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const persistBrandAndPreset = useCallback(async (
+    rawBrand?: string,
+    preset?: {
+      itemCode?: string;
+      workName?: string;
+      unit?: string;
+      cutSize?: string;
+      priority?: string;
+      remarks?: string;
+    }
+  ) => {
+    const brandName = String(rawBrand || '').trim().toUpperCase();
+    const codeUpper = String(preset?.itemCode || '').trim().toUpperCase();
+
+    if (brandName) {
+      setSavedBrands(prev => {
+        if (prev.includes(brandName)) return prev;
+        const next = [...prev, brandName].sort();
+        try {
+          localStorage.setItem('enerpack_saved_brands', JSON.stringify(next));
+        } catch {
+          // ignore localStorage quota errors
+        }
+        return next;
+      });
+
+      const brandDocId = `BRAND_${encodeURIComponent(brandName).replace(/\./g, '%2E').slice(0, 120)}`;
+      setDoc(
+        doc(db, 'brands', brandDocId),
+        { name: brandName, updatedAt: Timestamp.now() },
+        { merge: true }
+      ).catch(err => console.error('Failed to persist brand:', err));
+    }
+
+    if (codeUpper && (brandName || preset?.workName)) {
+      const cleanWorkName = String(preset?.workName || '').trim();
+      const cleanUnit = String(preset?.unit || '').trim();
+      const cleanCutSize = String(preset?.cutSize || '').trim();
+      const cleanPriority = String(preset?.priority || '').trim();
+      const cleanRemarks = String(preset?.remarks || '').trim();
+
+      setSavedItemPresets(prev => {
+        const existing = prev[codeUpper] || {};
+        const merged = {
+          ...existing,
+          itemCode: codeUpper,
+          company: brandName || existing.company || '',
+          workName: cleanWorkName || existing.workName || '',
+          unit: cleanUnit || existing.unit || '',
+          cutSize: cleanCutSize || existing.cutSize || '',
+          priority: cleanPriority || existing.priority || '',
+          remarks: cleanRemarks || existing.remarks || ''
+        };
+        const next = { ...prev, [codeUpper]: merged };
+        try {
+          localStorage.setItem('enerpack_item_presets', JSON.stringify(next));
+        } catch {
+          // ignore localStorage quota errors
+        }
+        return next;
+      });
+
+      const presetDocId = `ITEM_${encodeURIComponent(codeUpper).replace(/\./g, '%2E').slice(0, 120)}`;
+      const firestorePreset: Record<string, any> = {
+        itemCode: codeUpper,
+        updatedAt: Timestamp.now()
+      };
+      if (brandName) firestorePreset.company = brandName;
+      if (cleanWorkName) firestorePreset.workName = cleanWorkName;
+      if (cleanUnit) firestorePreset.unit = cleanUnit;
+      if (cleanCutSize) firestorePreset.cutSize = cleanCutSize;
+      if (cleanPriority) firestorePreset.priority = cleanPriority;
+      if (cleanRemarks) firestorePreset.remarks = cleanRemarks;
+
+      setDoc(
+        doc(db, 'itemPresets', presetDocId),
+        firestorePreset,
+        { merge: true }
+      ).catch(err => console.error('Failed to persist item preset:', err));
+    }
+  }, []);
+
+  const { currentMonthStartStr, prevMonthLabel } = useMemo(() => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const prevEnd = new Date(now.getFullYear(), now.getMonth(), 0);
+    return {
+      currentMonthStartStr: `${y}-${m}-01`,
+      prevMonthLabel: prevEnd.toLocaleDateString('en-US', { month: 'short', year: 'numeric' })
+    };
+  }, []);
+
+
+  const hasActiveStockOutFilter = useMemo(() => {
+    return Boolean(
+      (deferredStockOutSearch || '').trim() ||
+      Object.values(deferredStockOutFilters).some(v => String(v || '').trim().length > 0)
+    );
+  }, [deferredStockOutSearch, deferredStockOutFilters]);
+
+  const hasActiveStockInFilter = useMemo(() => {
+    return Boolean(
+      (deferredStockInSearch || '').trim() ||
+      Object.values(deferredStockInFilters).some(v => String(v || '').trim().length > 0)
+    );
+  }, [deferredStockInSearch, deferredStockInFilters]);
+
+  useEffect(() => {
+    if (activeTab !== 'Stock In Logs') {
+      setStockInCurrentPage(0);
+      setStockInPageCursors([]);
+    }
+    if (activeTab !== 'Stock Out Logs') {
+      setStockOutCurrentPage(0);
+      setStockOutPageCursors([]);
+    }
+  }, [activeTab]);
 
   const volumeMTD = useMemo(() => {
     const now = new Date();
@@ -1841,7 +2363,7 @@ export default function App() {
       })
       .reduce((acc, log) => acc + (log.out || 0), 0);
       
-    return inVolume + outVolume;
+    return roundQty(inVolume + outVolume);
   }, [stockInLogs, stockOutLogs]);
 
   const dashboardMovementData = useMemo(() => {
@@ -2225,10 +2747,9 @@ export default function App() {
     const finalItemCode = parsed.itemCode || matchResult?.item?.itemCode || '';
     let finalCompany = parsed.company || '';
     if (!finalCompany && finalItemCode) {
-      const lastLog = stockOutLogs.find(log => log.itemCode === finalItemCode && log.company) ||
-                      pendingWorks.find(w => w.itemCode === finalItemCode && w.company);
-      if (lastLog && lastLog.company) {
-        finalCompany = lastLog.company.toUpperCase();
+      const preset = findPresetByItemCode(finalItemCode);
+      if (preset && preset.company) {
+        finalCompany = preset.company;
       }
     }
 
@@ -2280,14 +2801,16 @@ export default function App() {
         true
       );
 
+      const woCompany = String(workOrderReview.company || '').trim().toUpperCase();
+      const woCode = String(workOrderReview.itemCode || workOrderReview.matchedItem?.itemCode || '').trim().toUpperCase();
       await addDoc(collection(db, 'pendingWorks'), {
         date: new Date().toISOString().split('T')[0],
         size: workOrderReview.size,
         gsm: workOrderReview.gsm,
-        qty: workOrderReview.requiredQty,
+        qty: roundQty(workOrderReview.requiredQty),
         unit: workOrderReview.isDouble ? 'GROSS' : 'KG',
-        company: workOrderReview.workName,
-        itemCode: workOrderReview.matchedItem?.itemCode || '',
+        company: woCompany,
+        itemCode: woCode,
         workName: workOrderReview.workName,
         cutSize: workOrderReview.size,
         sheets: workOrderReview.requiredSheets, // Keep sheets for reference
@@ -2296,6 +2819,14 @@ export default function App() {
         remarks: `WhatsApp Order Qty: ${workOrderReview.totalGross} (Negative Variance: ${workOrderReview.negativeVariance.toFixed(2)} ${workOrderReview.isDouble ? 'gross' : 'kg'})`,
         negativeVariance: workOrderReview.negativeVariance,
         timestamp: Timestamp.now()
+      });
+
+      persistBrandAndPreset(woCompany, {
+        itemCode: woCode,
+        workName: workOrderReview.workName,
+        unit: workOrderReview.isDouble ? 'GROSS' : 'KG',
+        cutSize: workOrderReview.size,
+        priority: 'HIGH'
       });
 
       toast.success('Work order processed and added to Pending Works!', { id: 'wo-proc' });
@@ -2347,6 +2878,421 @@ export default function App() {
   const [deliveringWork, setDeliveringWork] = useState<any | null>(null);
   const [isClearing, setIsClearing] = useState<string | null>(null);
 
+  const stockTrendBySku = useMemo(() => {
+    const adjBySku = new Map<string, any[]>();
+    monthStockAdjustments.forEach(adj => {
+      if (!adj.date || adj.date < currentMonthStartStr) return;
+      const key = normalizeSkuKey(adj.size, adj.gsm);
+      if (!adjBySku.has(key)) adjBySku.set(key, []);
+      adjBySku.get(key)!.push(adj);
+    });
+
+    const getAdjMillis = (adj: any) => {
+      if (adj.timestamp?.toMillis) return adj.timestamp.toMillis();
+      if (typeof adj.timestamp?.seconds === 'number') return adj.timestamp.seconds * 1000;
+      return new Date(adj.date || 0).getTime() || 0;
+    };
+
+    const inBySku = new Map<string, number>();
+    const combinedInLogs = monthStockInLogs.length > 0 ? monthStockInLogs : stockInLogs;
+    combinedInLogs.forEach(log => {
+      if (!log.date || log.date < currentMonthStartStr) return;
+      const key = normalizeSkuKey(log.size, log.gsm);
+      inBySku.set(key, roundQty((inBySku.get(key) || 0) + parseQty(log.quantity)));
+    });
+
+    const outBySku = new Map<string, number>();
+    const combinedOutLogs = monthStockOutLogs.length > 0 ? monthStockOutLogs : stockOutLogs;
+    combinedOutLogs.forEach(log => {
+      if (!log.date || log.date < currentMonthStartStr) return;
+      const key = normalizeSkuKey(log.size, log.gsm);
+      outBySku.set(key, roundQty((outBySku.get(key) || 0) + parseQty(log.out)));
+    });
+    pendingWorks.forEach(work => {
+      if (!work.date || work.date < currentMonthStartStr || work.status === 'CANCELLED') return;
+      const key = normalizeSkuKey(work.size, work.gsm);
+      outBySku.set(key, roundQty((outBySku.get(key) || 0) + parseQty(work.qty)));
+    });
+
+    const map: Record<string, { prevMonthEnd: number; delta: number }> = {};
+    inventory.forEach(section => {
+      (section.subSections || []).forEach((sub: any) => {
+        (sub.items || []).forEach((item: any) => {
+          const key = normalizeSkuKey(item.size, item.gsm);
+          const curStock = roundQty(item.stock);
+          const adjs = adjBySku.get(key);
+          let prevMonthEnd: number;
+          if (adjs && adjs.length > 0) {
+            const sorted = [...adjs].sort((a, b) => {
+              const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
+              if (dateCmp !== 0) return dateCmp;
+              return getAdjMillis(a) - getAdjMillis(b);
+            });
+            const earliest = sorted[0];
+            prevMonthEnd = earliest.source === 'NEW_SKU' ? 0 : roundQty(earliest.openingBalance ?? 0);
+          } else {
+            const monthIn = inBySku.get(key) || 0;
+            const monthOut = outBySku.get(key) || 0;
+            prevMonthEnd = roundQty(curStock - monthIn + monthOut);
+          }
+          map[key] = {
+            prevMonthEnd,
+            delta: roundQty(curStock - prevMonthEnd)
+          };
+        });
+      });
+    });
+
+    return map;
+  }, [inventory, monthStockAdjustments, monthStockInLogs, monthStockOutLogs, stockInLogs, stockOutLogs, pendingWorks, currentMonthStartStr]);
+
+  const workBrandSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    savedBrands.forEach(b => {
+      const clean = String(b || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    Object.values(savedItemPresets).forEach((p: any) => {
+      const clean = String(p?.company || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    pendingWorks.forEach(w => {
+      const clean = String(w.company || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    stockOutLogs.forEach(l => {
+      const clean = String(l.company || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    stockOutPageLogs.forEach(l => {
+      const clean = String(l.company || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    (stockOutSearchPool || []).forEach(l => {
+      const clean = String(l.company || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    return Array.from(set).sort((a, b) => b.length - a.length);
+  }, [savedBrands, savedItemPresets, pendingWorks, stockOutLogs, stockOutPageLogs, stockOutSearchPool]);
+
+  const allBrandSuggestions = useMemo(() => {
+    const set = new Set<string>(workBrandSuggestions);
+    stockInLogs.forEach(l => {
+      const clean = String(l.company || '').trim().toUpperCase();
+      if (clean) set.add(clean);
+    });
+    return Array.from(set).sort();
+  }, [workBrandSuggestions, stockInLogs]);
+
+  const { companyByItemCode, companyByWorkName } = useMemo(() => {
+    const byCode = new Map<string, string>();
+    const byWork = new Map<string, string>();
+
+    const register = (rawComp: any, rawCode: any, rawWork: any) => {
+      const comp = String(rawComp || '').trim().toUpperCase();
+      if (!comp) return;
+      const code = String(rawCode || '').trim().toUpperCase();
+      const work = String(rawWork || '').trim().replace(/\s+/g, ' ').toUpperCase();
+      if (code && !byCode.has(code)) byCode.set(code, comp);
+      if (work && !byWork.has(work)) byWork.set(work, comp);
+    };
+
+    Object.values(savedItemPresets).forEach((p: any) => register(p?.company, p?.itemCode, p?.workName));
+    pendingWorks.forEach(w => register(w.company, w.itemCode, w.workName));
+    stockOutLogs.forEach(l => register(l.company, l.itemCode, l.workName));
+    stockOutPageLogs.forEach(l => register(l.company, l.itemCode, l.workName));
+    (stockOutSearchPool || []).forEach(l => register(l.company, l.itemCode, l.workName));
+
+    return { companyByItemCode: byCode, companyByWorkName: byWork };
+  }, [savedItemPresets, pendingWorks, stockOutLogs, stockOutPageLogs, stockOutSearchPool]);
+
+  const resolveCompanyForEntry = useCallback((entry: { company?: any; itemCode?: any; workName?: any } | null | undefined): string => {
+    if (!entry) return '';
+    const direct = String(entry.company || '').trim().toUpperCase();
+    if (direct) return direct;
+
+    const codeUpper = String(entry.itemCode || '').trim().toUpperCase();
+    if (codeUpper && companyByItemCode.has(codeUpper)) {
+      return companyByItemCode.get(codeUpper)!;
+    }
+
+    const workUpper = String(entry.workName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    if (workUpper) {
+      if (companyByWorkName.has(workUpper)) {
+        return companyByWorkName.get(workUpper)!;
+      }
+      for (const brand of workBrandSuggestions) {
+        if (brand.length < 2) continue;
+        if (
+          workUpper === brand ||
+          workUpper.startsWith(`${brand} `) ||
+          workUpper.startsWith(`${brand}-`) ||
+          workUpper.endsWith(` ${brand}`) ||
+          workUpper.includes(` ${brand} `)
+        ) {
+          return brand;
+        }
+      }
+    }
+
+    return '';
+  }, [companyByItemCode, companyByWorkName, workBrandSuggestions]);
+
+  const propagateCompanyToLogs = useCallback(async (rawCompany: string, rawItemCode?: string, rawWorkName?: string) => {
+    const cleanCompany = String(rawCompany || '').trim().toUpperCase();
+    const codeUpper = String(rawItemCode || '').trim().toUpperCase();
+    const workUpper = String(rawWorkName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    if (!cleanCompany || (!codeUpper && !workUpper)) return;
+
+    const seenOutIds = new Set<string>();
+    const outPool = [...stockOutLogs, ...stockOutPageLogs, ...(stockOutSearchPool || [])];
+    const outUpdates: Promise<void>[] = [];
+
+    for (const log of outPool) {
+      if (!log?.id || seenOutIds.has(log.id)) continue;
+      seenOutIds.add(log.id);
+      if (String(log.company || '').trim()) continue;
+      const logCode = String(log.itemCode || '').trim().toUpperCase();
+      const logWork = String(log.workName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+      if ((codeUpper && logCode === codeUpper) || (workUpper && logWork === workUpper)) {
+        syncedCompanyLogIdsRef.current.add(log.id);
+        outUpdates.push(
+          updateDoc(doc(db, 'stockOutLogs', log.id), { company: cleanCompany }).catch(() => {})
+        );
+      }
+    }
+
+    const pendingUpdates: Promise<void>[] = [];
+    for (const work of pendingWorks) {
+      if (!work?.id || String(work.company || '').trim()) continue;
+      const wCode = String(work.itemCode || '').trim().toUpperCase();
+      const wWork = String(work.workName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+      if ((codeUpper && wCode === codeUpper) || (workUpper && wWork === workUpper)) {
+        pendingUpdates.push(
+          updateDoc(doc(db, 'pendingWorks', work.id), { company: cleanCompany }).catch(() => {})
+        );
+      }
+    }
+
+    if (outUpdates.length > 0 || pendingUpdates.length > 0) {
+      await Promise.all([...outUpdates, ...pendingUpdates]);
+    }
+  }, [stockOutLogs, stockOutPageLogs, stockOutSearchPool, pendingWorks]);
+
+  const handleSyncStockOutCompanies = useCallback(async () => {
+    if (!canEdit || isSyncingCompanies) return;
+    setIsSyncingCompanies(true);
+    try {
+      const [presetsSnap, pendingSnap, outSnap, brandsSnap] = await Promise.all([
+        getDocs(collection(db, 'itemPresets')),
+        getDocs(collection(db, 'pendingWorks')),
+        getDocs(collection(db, 'stockOutLogs')),
+        getDocs(collection(db, 'brands'))
+      ]);
+
+      const byCode = new Map<string, string>(companyByItemCode);
+      const byWork = new Map<string, string>(companyByWorkName);
+      const brandSet = new Set<string>(workBrandSuggestions);
+
+      const addRef = (rawComp: any, rawCode: any, rawWork: any) => {
+        const comp = String(rawComp || '').trim().toUpperCase();
+        if (!comp) return;
+        brandSet.add(comp);
+        const code = String(rawCode || '').trim().toUpperCase();
+        const work = String(rawWork || '').trim().replace(/\s+/g, ' ').toUpperCase();
+        if (code && !byCode.has(code)) byCode.set(code, comp);
+        if (work && !byWork.has(work)) byWork.set(work, comp);
+      };
+
+      brandsSnap.docs.forEach(d => {
+        const name = String((d.data() as any)?.name || '').trim().toUpperCase();
+        if (name) brandSet.add(name);
+      });
+      presetsSnap.docs.forEach(d => {
+        const data = d.data() as any;
+        addRef(data?.company, data?.itemCode, data?.workName);
+      });
+      pendingSnap.docs.forEach(d => {
+        const data = d.data() as any;
+        addRef(data?.company, data?.itemCode, data?.workName);
+      });
+      outSnap.docs.forEach(d => {
+        const data = d.data() as any;
+        addRef(data?.company, data?.itemCode, data?.workName);
+      });
+
+      const brandMatchers = Array.from(brandSet).filter(b => b.length >= 2).sort((a, b) => b.length - a.length);
+      const resolveFromAll = (data: any): string => {
+        const direct = String(data?.company || '').trim().toUpperCase();
+        if (direct) return direct;
+        const code = String(data?.itemCode || '').trim().toUpperCase();
+        if (code && byCode.has(code)) return byCode.get(code)!;
+        const work = String(data?.workName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+        if (work) {
+          if (byWork.has(work)) return byWork.get(work)!;
+          for (const brand of brandMatchers) {
+            if (
+              work === brand ||
+              work.startsWith(`${brand} `) ||
+              work.startsWith(`${brand}-`) ||
+              work.endsWith(` ${brand}`) ||
+              work.includes(` ${brand} `)
+            ) {
+              return brand;
+            }
+          }
+        }
+        return '';
+      };
+
+      const targets: Array<{ ref: any; company: string }> = [];
+      outSnap.docs.forEach(d => {
+        const data = d.data() as any;
+        if (!String(data?.company || '').trim()) {
+          const resolved = resolveFromAll(data);
+          if (resolved) {
+            targets.push({ ref: d.ref, company: resolved });
+          }
+        }
+      });
+      pendingSnap.docs.forEach(d => {
+        const data = d.data() as any;
+        if (!String(data?.company || '').trim()) {
+          const resolved = resolveFromAll(data);
+          if (resolved) {
+            targets.push({ ref: d.ref, company: resolved });
+          }
+        }
+      });
+
+      for (let i = 0; i < targets.length; i += 400) {
+        const batch = writeBatch(db);
+        const chunk = targets.slice(i, i + 400);
+        chunk.forEach(item => batch.update(item.ref, { company: item.company }));
+        await batch.commit();
+      }
+
+      setStockOutCountRefreshKey(k => k + 1);
+      if (targets.length > 0) {
+        toast.success(`Synced Company column on ${targets.length} record(s)`);
+      } else {
+        toast.info('All matching records already have Company filled');
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'stockOutLogs');
+    } finally {
+      setIsSyncingCompanies(false);
+    }
+  }, [canEdit, isSyncingCompanies, companyByItemCode, companyByWorkName, workBrandSuggestions]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || !canEdit) return;
+    const pool = [...stockOutPageLogs, ...stockOutLogs, ...(stockOutSearchPool || [])];
+    const pendingUpdates: Array<{ id: string; company: string }> = [];
+    const seen = new Set<string>();
+
+    for (const log of pool) {
+      if (!log?.id || seen.has(log.id) || syncedCompanyLogIdsRef.current.has(log.id)) continue;
+      seen.add(log.id);
+      if (String(log.company || '').trim()) continue;
+      const resolved = resolveCompanyForEntry(log);
+      if (resolved) {
+        syncedCompanyLogIdsRef.current.add(log.id);
+        pendingUpdates.push({ id: log.id, company: resolved });
+      }
+    }
+
+    if (pendingUpdates.length === 0) return;
+
+    const batch = writeBatch(db);
+    pendingUpdates.slice(0, 100).forEach(u => {
+      batch.update(doc(db, 'stockOutLogs', u.id), { company: u.company });
+    });
+    batch.commit().catch(() => {
+      pendingUpdates.slice(0, 100).forEach(u => syncedCompanyLogIdsRef.current.delete(u.id));
+    });
+  }, [isAuthenticated, isAuthReady, canEdit, stockOutPageLogs, stockOutLogs, stockOutSearchPool, resolveCompanyForEntry]);
+
+  const findPresetByItemCode = useCallback((rawCode: string) => {
+    const trimmed = String(rawCode || '').trim().toUpperCase();
+    if (!trimmed) return null;
+    const allOutPool = [...stockOutLogs, ...stockOutPageLogs, ...(stockOutSearchPool || [])];
+    const saved = savedItemPresets[trimmed];
+    const outWithCompany = allOutPool.find(log => String(log.itemCode || '').trim().toUpperCase() === trimmed && String(log.company || '').trim());
+    const pendingWithCompany = pendingWorks.find(w => String(w.itemCode || '').trim().toUpperCase() === trimmed && String(w.company || '').trim());
+    const outAny = outWithCompany || allOutPool.find(log => String(log.itemCode || '').trim().toUpperCase() === trimmed);
+    const pendingAny = pendingWithCompany || pendingWorks.find(w => String(w.itemCode || '').trim().toUpperCase() === trimmed);
+    if (!saved && !outAny && !pendingAny) return null;
+    const workName = saved?.workName || outAny?.workName || pendingAny?.workName || '';
+    const resolvedCompany = resolveCompanyForEntry({
+      company: saved?.company || outWithCompany?.company || pendingWithCompany?.company || outAny?.company || pendingAny?.company || '',
+      itemCode: trimmed,
+      workName
+    });
+    return {
+      itemCode: trimmed,
+      company: resolvedCompany,
+      workName,
+      unit: saved?.unit || outAny?.unit || pendingAny?.unit || '',
+      cutSize: saved?.cutSize || outAny?.cutSize || pendingAny?.cutSize || '',
+      status: outAny?.status || pendingAny?.status || '',
+      priority: saved?.priority || pendingAny?.priority || outAny?.priority || '',
+      remarks: saved?.remarks || outAny?.remarks || pendingAny?.remarks || ''
+    };
+  }, [savedItemPresets, stockOutLogs, stockOutPageLogs, stockOutSearchPool, pendingWorks, resolveCompanyForEntry]);
+
+  const renderBrandDropdown = (
+    currentValue: string,
+    onSelect: (brand: string) => void,
+    closeDropdown: () => void
+  ) => {
+    const queryText = String(currentValue || '').trim().toUpperCase();
+    const filtered = allBrandSuggestions.filter(c => !queryText || c.includes(queryText));
+    const exactMatch = queryText ? allBrandSuggestions.includes(queryText) : false;
+
+    return (
+      <div className="absolute z-50 left-0 right-0 mt-1 bg-white border border-slate-200 rounded-2xl shadow-xl max-h-48 overflow-y-auto">
+        {queryText && !exactMatch && (
+          <div
+            onMouseDown={(e) => {
+              e.preventDefault();
+              persistBrandAndPreset(queryText);
+              onSelect(queryText);
+              closeDropdown();
+              toast.success(`Brand "${queryText}" saved for future auto-fill`);
+            }}
+            className="px-4 py-2.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 cursor-pointer border-b border-emerald-100 flex items-center justify-between gap-2"
+          >
+            <span className="flex items-center gap-1.5">
+              <Plus size={14} /> Save &amp; Use &ldquo;{queryText}&rdquo;
+            </span>
+            <span className="text-[10px] uppercase tracking-wider text-emerald-600 font-semibold">Auto-fill</span>
+          </div>
+        )}
+        {filtered.length === 0 ? (
+          !queryText ? (
+            <div className="px-4 py-2.5 text-xs text-slate-400 italic">Type a new brand name to save for future auto-fill</div>
+          ) : null
+        ) : (
+          filtered.map((comp: string, idx: number) => (
+            <div
+              key={`${comp}-${idx}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                persistBrandAndPreset(comp);
+                onSelect(comp);
+                closeDropdown();
+              }}
+              className="px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer border-b border-slate-50 last:border-0"
+            >
+              {comp}
+            </div>
+          ))
+        )}
+      </div>
+    );
+  };
+
   const handleClearCollection = (collectionName: string, label: string) => {
     setConfirmModal({
       isOpen: true,
@@ -2374,22 +3320,32 @@ export default function App() {
   const [deliveryFormData, setDeliveryFormData] = useState({ 
     vehicleNumber: 'KL65S7466', 
     deliveryLocation: 'AKP',
-    deliveryDate: new Date().toISOString().split('T')[0]
+    deliveryDate: new Date().toISOString().split('T')[0],
+    company: ''
   });
 
   const handleDeliverWork = async (work: any, deliveryData: any) => {
     try {
+      const codeUpper = String(work.itemCode || '').trim().toUpperCase();
+      const matchedPreset = codeUpper ? findPresetByItemCode(codeUpper) : null;
+      const resolvedCompany = resolveCompanyForEntry({
+        company: deliveryData.company || work.company || matchedPreset?.company || '',
+        itemCode: codeUpper,
+        workName: work.workName
+      });
+
       const newLog = {
         date: work.date,
         deliveryDate: deliveryData.deliveryDate,
         size: work.size,
         gsm: work.gsm,
-        out: work.qty,
+        out: parseQty(work.qty),
         unit: work.unit,
-        itemCode: work.itemCode,
+        company: resolvedCompany,
+        itemCode: codeUpper || work.itemCode || '',
         workName: work.workName,
         cutSize: work.cutSize,
-        sheets: work.sheets,
+        sheets: parseQty(work.sheets),
         status: 'DELIVERED',
         vehicle: deliveryData.vehicleNumber,
         location: deliveryData.deliveryLocation,
@@ -2398,7 +3354,18 @@ export default function App() {
       };
       await addDoc(collection(db, 'stockOutLogs'), newLog);
       await deleteDoc(doc(db, 'pendingWorks', work.id));
-      logAction(`Delivered work: ${work.workName}`);
+      persistBrandAndPreset(resolvedCompany, {
+        itemCode: codeUpper,
+        workName: work.workName,
+        unit: work.unit,
+        cutSize: work.cutSize,
+        priority: work.priority,
+        remarks: work.remarks
+      });
+      if (resolvedCompany) {
+        propagateCompanyToLogs(resolvedCompany, codeUpper, work.workName);
+      }
+      logAction(`Delivered work: ${work.workName}${resolvedCompany ? ` (${resolvedCompany})` : ''}`);
       return true;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'pendingWorks/stockOutLogs');
@@ -2452,72 +3419,67 @@ export default function App() {
       return inventoryData;
     }
     const sections: any[] = [];
-    flatList.forEach(item => {
-      const cleanGsm = String(item.gsm || '').toUpperCase().replace('GSM', '').trim();
-      let computedSectionTitle = item.sectionTitle || `${cleanGsm} GSM SECTION`;
-      
-      const titlePartsStr = computedSectionTitle.toUpperCase().replace('GSM', '').replace('SECTION', '').replace(/\s+/g, '');
-      const cleanGsmNoSpace = cleanGsm.replace(/\s+/g, '');
-      
-      if (!titlePartsStr.includes(cleanGsmNoSpace)) {
-        computedSectionTitle = `${cleanGsm} GSM SECTION`;
-      }
+    const seenGlobalItems = new Set<string>();
 
-      let section = sections.find(s => s.title === computedSectionTitle);
+    flatList.forEach(item => {
+      const placement = resolveInventoryPlacement(item.size, item.gsm, item.sectionTitle);
+      const skuKey = normalizeSkuKey(placement.size, placement.gsm);
+      if (!placement.size || seenGlobalItems.has(skuKey)) return;
+      seenGlobalItems.add(skuKey);
+
+      const normalizedItem = {
+        ...item,
+        size: placement.size,
+        gsm: placement.gsm,
+        sectionTitle: placement.sectionTitle,
+        subSectionTitle: placement.subSectionTitle
+      };
+
+      let section = sections.find(s => s.title === placement.sectionTitle);
       if (!section) {
-        section = { title: computedSectionTitle, subSections: [] };
+        section = { title: placement.sectionTitle, subSections: [] };
         sections.push(section);
       }
-      let subSection = section.subSections.find((ss: any) => ss.title === item.subSectionTitle);
+      let subSection = section.subSections.find((ss: any) => ss.title === placement.subSectionTitle);
       if (!subSection) {
-        subSection = { title: item.subSectionTitle, items: [] };
+        subSection = { title: placement.subSectionTitle, items: [] };
         section.subSections.push(subSection);
       }
-      subSection.items.push(item);
+      subSection.items.push(normalizedItem);
     });
-    
-    // Remove duplicates globally across all sections and subsections
-    const seenGlobalItems = new Set();
-    sections.forEach(s => {
-      s.subSections.forEach((ss: any) => {
-        ss.items = ss.items.filter((item: any) => {
-          const size = String(item.size || '').trim().toLowerCase();
-          const gsm = String(item.gsm || '').trim().toLowerCase();
-          const key = `${size}-${gsm}`;
-          if (seenGlobalItems.has(key)) return false;
-          seenGlobalItems.add(key);
-          return true;
-        });
-      });
-    });
-    
-    // Sort items within subsections
+
+    // Sort subsections & items serially within each section
     sections.forEach(s => {
       s.subSections.sort((a: any, b: any) => {
-        if (a.title === "SINGLE SIZE") return -1;
-        if (b.title === "SINGLE SIZE") return 1;
-        if (a.title === "DOUBLE SIZE") return -1;
-        if (b.title === "DOUBLE SIZE") return 1;
-        return a.title.localeCompare(b.title);
+        const numA = parseInt((String(a.title).match(/(\d+)/) || [])[1] || '0', 10);
+        const numB = parseInt((String(b.title).match(/(\d+)/) || [])[1] || '0', 10);
+        if (numA !== numB) return numB - numA;
+
+        const aIsSingle = String(a.title).toUpperCase().includes('SINGLE');
+        const bIsSingle = String(b.title).toUpperCase().includes('SINGLE');
+        if (aIsSingle !== bIsSingle) return aIsSingle ? -1 : 1;
+
+        const aIsDouble = String(a.title).toUpperCase().includes('DOUBLE');
+        const bIsDouble = String(b.title).toUpperCase().includes('DOUBLE');
+        if (aIsDouble !== bIsDouble) return aIsDouble ? 1 : -1;
+
+        return String(a.title).localeCompare(String(b.title));
       });
+
       s.subSections.forEach((ss: any) => {
-        ss.items.sort((a: any, b: any) => sortSizes(a.size, b.size));
+        ss.items = sortItemsSerially(ss.items);
       });
     });
 
-    // Sort sections by GSM descending
+    // Sort sections by highest GSM descending
     sections.sort((a, b) => {
       const getGsm = (title: string) => {
-        const match = title.match(/(\d+)/);
-        return match ? parseInt(match[1]) : 0;
+        const match = String(title).match(/(\d+)/);
+        return match ? parseInt(match[1], 10) : 0;
       };
-      
       const gsmA = getGsm(a.title);
       const gsmB = getGsm(b.title);
-      
-      if (gsmA !== gsmB) {
-        return gsmB - gsmA;
-      }
+      if (gsmA !== gsmB) return gsmB - gsmA;
       return a.title.localeCompare(b.title);
     });
 
@@ -2643,13 +3605,13 @@ export default function App() {
       setInventory(structuredInventory);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'inventory'));
 
-    const stockInQuery = query(collection(db, 'stockInLogs'), orderBy('timestamp', 'desc'));
+    const stockInQuery = query(collection(db, 'stockInLogs'), orderBy('timestamp', 'desc'), limit(200));
     const unsubscribeStockIn = onSnapshot(stockInQuery, (snapshot) => {
       const logs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       setStockInLogs(logs);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'stockInLogs'));
 
-    const stockOutQuery = query(collection(db, 'stockOutLogs'), orderBy('timestamp', 'desc'));
+    const stockOutQuery = query(collection(db, 'stockOutLogs'), orderBy('timestamp', 'desc'), limit(200));
     const unsubscribeStockOut = onSnapshot(stockOutQuery, (snapshot) => {
       const logs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       setStockOutLogs(logs);
@@ -2661,10 +3623,8 @@ export default function App() {
         const data = docSnap.data();
         let rawStatus = (data.status || 'CUTTING').toString().trim();
         let status = rawStatus.toUpperCase();
-        // If a pending work doc has status DELIVERED or invalid, heal/sanitize to CUTTING because it is active in pending works
         if (status === 'DELIVERED') {
           status = 'CUTTING';
-          updateDoc(docSnap.ref, { status: 'CUTTING' }).catch(() => {});
         }
         return { id: docSnap.id, ...data, status };
       });
@@ -2698,6 +3658,71 @@ export default function App() {
       setReorderDrafts(drafts);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'reorderDrafts'));
 
+    const brandsQuery = query(collection(db, 'brands'));
+    const unsubscribeBrands = onSnapshot(brandsQuery, (snapshot) => {
+      const list = Array.from(
+        new Set(
+          snapshot.docs
+            .map(docSnap => String((docSnap.data() as any)?.name || '').trim().toUpperCase())
+            .filter(Boolean)
+        )
+      ).sort();
+      setSavedBrands(prev => {
+        const merged = Array.from(new Set([...prev, ...list])).sort();
+        try {
+          localStorage.setItem('enerpack_saved_brands', JSON.stringify(merged));
+        } catch {
+          // ignore localStorage errors
+        }
+        return merged;
+      });
+    }, (error) => console.error('Failed to sync brands:', error));
+
+    const itemPresetsQuery = query(collection(db, 'itemPresets'));
+    const unsubscribeItemPresets = onSnapshot(itemPresetsQuery, (snapshot) => {
+      const remotePresets: Record<string, any> = {};
+      snapshot.docs.forEach(docSnap => {
+        const data = docSnap.data() as any;
+        const code = String(data?.itemCode || '').trim().toUpperCase();
+        if (code) {
+          remotePresets[code] = { ...data, itemCode: code };
+        }
+      });
+      setSavedItemPresets(prev => {
+        const merged = { ...prev, ...remotePresets };
+        try {
+          localStorage.setItem('enerpack_item_presets', JSON.stringify(merged));
+        } catch {
+          // ignore localStorage errors
+        }
+        return merged;
+      });
+    }, (error) => console.error('Failed to sync itemPresets:', error));
+
+    const monthAdjQuery = query(
+      collection(db, 'stockAdjustments'),
+      where('date', '>=', currentMonthStartStr)
+    );
+    const unsubscribeMonthAdj = onSnapshot(monthAdjQuery, (snapshot) => {
+      setMonthStockAdjustments(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (error) => console.error('Failed to sync month stockAdjustments:', error));
+
+    const monthInQuery = query(
+      collection(db, 'stockInLogs'),
+      where('date', '>=', currentMonthStartStr)
+    );
+    const unsubscribeMonthIn = onSnapshot(monthInQuery, (snapshot) => {
+      setMonthStockInLogs(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (error) => console.error('Failed to sync month stockInLogs:', error));
+
+    const monthOutQuery = query(
+      collection(db, 'stockOutLogs'),
+      where('date', '>=', currentMonthStartStr)
+    );
+    const unsubscribeMonthOut = onSnapshot(monthOutQuery, (snapshot) => {
+      setMonthStockOutLogs(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (error) => console.error('Failed to sync month stockOutLogs:', error));
+
     return () => {
       unsubscribeStaffs();
       unsubscribeApprovals();
@@ -2710,8 +3735,211 @@ export default function App() {
       unsubscribeReorderHistory();
       unsubscribeJobCards();
       unsubscribeReorderDrafts();
+      unsubscribeBrands();
+      unsubscribeItemPresets();
+      unsubscribeMonthAdj();
+      unsubscribeMonthIn();
+      unsubscribeMonthOut();
     };
-  }, [isAuthenticated, isAuthReady]);
+  }, [isAuthenticated, isAuthReady, currentMonthStartStr]);
+
+  // Server-side cursor pagination listener for Stock Out Logs page
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Stock Out Logs' || hasActiveStockOutFilter) {
+      return;
+    }
+
+    setStockOutPageLoading(true);
+    const cursorDoc = stockOutCurrentPage > 0 ? stockOutPageCursors[stockOutCurrentPage - 1] : null;
+    const constraints: any[] = [orderBy('timestamp', 'desc')];
+    if (cursorDoc) {
+      constraints.push(startAfter(cursorDoc));
+    }
+    constraints.push(limit(stockOutPageSize + 1));
+
+    const pageQuery = query(collection(db, 'stockOutLogs'), ...constraints);
+    const unsubscribePage = onSnapshot(pageQuery, (snapshot) => {
+      const hasMore = snapshot.docs.length > stockOutPageSize;
+      const pageDocs = hasMore ? snapshot.docs.slice(0, stockOutPageSize) : snapshot.docs;
+      const formattedLogs = pageDocs.map(docSnap => {
+        const data = docSnap.data();
+        return {
+          id: docSnap.id,
+          ...data,
+          _fmtDate: formatLogDate(data.date || ''),
+          _fmtDeliveryDate: formatLogDate(data.deliveryDate || data.date || '')
+        };
+      });
+      setStockOutPageLogs(formattedLogs);
+      setStockOutHasNextPage(hasMore);
+      setStockOutLastDoc(pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null);
+      setStockOutPageLoading(false);
+    }, (error) => {
+      setStockOutPageLoading(false);
+      handleFirestoreError(error, OperationType.LIST, 'stockOutLogs');
+    });
+
+    return () => unsubscribePage();
+  }, [isAuthenticated, isAuthReady, activeTab, hasActiveStockOutFilter, stockOutCurrentPage, stockOutPageSize, stockOutPageCursors]);
+
+  // Fetch exact total count via Firestore aggregation without reading documents
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Stock Out Logs') return;
+    let cancelled = false;
+    getCountFromServer(collection(db, 'stockOutLogs'))
+      .then(snap => {
+        if (!cancelled) setStockOutTotalCount(snap.data().count);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isAuthenticated, isAuthReady, activeTab, stockOutCountRefreshKey]);
+
+  // On-demand server fetch when searching/filtering Stock Out Logs
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Stock Out Logs') return;
+    if (!hasActiveStockOutFilter) {
+      setStockOutSearchPool(null);
+      return;
+    }
+
+    let cancelled = false;
+    setStockOutPageLoading(true);
+    const searchQ = query(collection(db, 'stockOutLogs'), orderBy('timestamp', 'desc'), limit(stockOutSearchLimit));
+    getDocs(searchQ)
+      .then(snapshot => {
+        if (cancelled) return;
+        const formatted = snapshot.docs.map(docSnap => {
+          const data = docSnap.data();
+          return {
+            id: docSnap.id,
+            ...data,
+            _fmtDate: formatLogDate(data.date || ''),
+            _fmtDeliveryDate: formatLogDate(data.deliveryDate || data.date || '')
+          };
+        });
+        setStockOutSearchPool(formatted);
+        setStockOutPageLoading(false);
+      })
+      .catch(error => {
+        if (!cancelled) {
+          setStockOutPageLoading(false);
+          handleFirestoreError(error, OperationType.LIST, 'stockOutLogs');
+        }
+      });
+
+    return () => { cancelled = true; };
+  }, [isAuthenticated, isAuthReady, activeTab, hasActiveStockOutFilter, stockOutSearchLimit, stockOutCountRefreshKey]);
+
+  // Reset to page 0 when search/filters change
+  useEffect(() => {
+    setStockOutCurrentPage(0);
+    setStockOutPageCursors([]);
+  }, [deferredStockOutSearch, deferredStockOutFilters]);
+
+  // Server-side cursor pagination listener for Stock In Logs page
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Stock In Logs' || hasActiveStockInFilter) {
+      return;
+    }
+
+    setStockInPageLoading(true);
+    const cursorDoc = stockInCurrentPage > 0 ? stockInPageCursors[stockInCurrentPage - 1] : null;
+    const constraints: any[] = [orderBy('timestamp', 'desc')];
+    if (cursorDoc) {
+      constraints.push(startAfter(cursorDoc));
+    }
+    constraints.push(limit(stockInPageSize + 1));
+
+    const pageQuery = query(collection(db, 'stockInLogs'), ...constraints);
+    const unsubscribePage = onSnapshot(pageQuery, (snapshot) => {
+      const hasMore = snapshot.docs.length > stockInPageSize;
+      const pageDocs = hasMore ? snapshot.docs.slice(0, stockInPageSize) : snapshot.docs;
+      const formattedLogs = pageDocs.map(docSnap => {
+        const data = docSnap.data();
+        return {
+          id: docSnap.id,
+          ...data,
+          _fmtDate: formatDate(data.date || '')
+        };
+      });
+      setStockInPageLogs(formattedLogs);
+      setStockInHasNextPage(hasMore);
+      setStockInLastDoc(pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null);
+      setStockInPageLoading(false);
+    }, (error) => {
+      setStockInPageLoading(false);
+      handleFirestoreError(error, OperationType.LIST, 'stockInLogs');
+    });
+
+    return () => unsubscribePage();
+  }, [isAuthenticated, isAuthReady, activeTab, hasActiveStockInFilter, stockInCurrentPage, stockInPageSize, stockInPageCursors]);
+
+  // Fetch exact total count for Stock In Logs via Firestore aggregation
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Stock In Logs') return;
+    let cancelled = false;
+    getCountFromServer(collection(db, 'stockInLogs'))
+      .then(snap => {
+        if (!cancelled) setStockInTotalCount(snap.data().count);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isAuthenticated, isAuthReady, activeTab, stockInCountRefreshKey]);
+
+  // On-demand server fetch when searching/filtering Stock In Logs
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Stock In Logs') return;
+    if (!hasActiveStockInFilter) {
+      setStockInSearchPool(null);
+      return;
+    }
+
+    let cancelled = false;
+    setStockInPageLoading(true);
+    const searchQ = query(collection(db, 'stockInLogs'), orderBy('timestamp', 'desc'), limit(stockInSearchLimit));
+    getDocs(searchQ)
+      .then(snapshot => {
+        if (cancelled) return;
+        const formatted = snapshot.docs.map(docSnap => {
+          const data = docSnap.data();
+          return {
+            id: docSnap.id,
+            ...data,
+            _fmtDate: formatDate(data.date || '')
+          };
+        });
+        setStockInSearchPool(formatted);
+        setStockInPageLoading(false);
+      })
+      .catch(error => {
+        if (!cancelled) {
+          setStockInPageLoading(false);
+          handleFirestoreError(error, OperationType.LIST, 'stockInLogs');
+        }
+      });
+
+    return () => { cancelled = true; };
+  }, [isAuthenticated, isAuthReady, activeTab, hasActiveStockInFilter, stockInSearchLimit, stockInCountRefreshKey]);
+
+  // Reset Stock In pagination to page 0 when search/filters change
+  useEffect(() => {
+    setStockInCurrentPage(0);
+    setStockInPageCursors([]);
+  }, [deferredStockInSearch, deferredStockInFilters]);
+
+  // Load broader history lazily only when Demand Forecast tab is active
+  useEffect(() => {
+    if (!isAuthenticated || !isAuthReady || activeTab !== 'Demand Forecast') return;
+    let cancelled = false;
+    const forecastQ = query(collection(db, 'stockOutLogs'), orderBy('timestamp', 'desc'), limit(1000));
+    getDocs(forecastQ)
+      .then(snapshot => {
+        if (cancelled) return;
+        setForecastStockOutLogs(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isAuthenticated, isAuthReady, activeTab]);
 
   const notifyAdmin = async (type: string, details: string) => {
     // In Firebase version, we can just log it or send a specific notification if needed
@@ -2795,6 +4023,7 @@ export default function App() {
 
     try {
       await addDoc(collection(db, 'reorderHistory'), newHistoryEntry);
+      persistBrandAndPreset(tracking.company);
       // Delete draft if it exists
       const draftId = `${item.size}-${item.gsm}`;
       await deleteDoc(doc(db, 'reorderDrafts', draftId));
@@ -2830,11 +4059,11 @@ export default function App() {
       if (exportType === 'xlsx') handleExportXLSX();
       else handleExportPDF();
     } else if (exportSource === 'stockIn') {
-      if (exportType === 'xlsx') handleExportStockInXLSX();
-      else handleExportStockInPDF();
+      if (exportType === 'xlsx') void handleExportStockInXLSX();
+      else void handleExportStockInPDF();
     } else if (exportSource === 'stockOut') {
-      if (exportType === 'xlsx') handleExportStockOutXLSX();
-      else handleExportStockOutPDF();
+      if (exportType === 'xlsx') void handleExportStockOutXLSX();
+      else void handleExportStockOutPDF();
     } else if (exportSource === 'pendingWorks') {
       if (exportType === 'xlsx') handleExportPendingWorksXLSX();
       else handleExportPendingWorksPDF();
@@ -3166,7 +4395,8 @@ export default function App() {
 
         const data = itemSnap.data() as any;
         const openingStock = Number(data.stock) || 0;
-        const newStock = Math.round((openingStock + delta) * 100) / 100;
+        const cleanDelta = roundQty(delta);
+        const newStock = roundQty(openingStock + cleanDelta);
 
         // Check negative stock authorization
         if (newStock < 0 && !force) {
@@ -3363,7 +4593,7 @@ export default function App() {
     if (!stockInItem || !stockInItem.formData.quantity) return;
     if (isProcessingStockIn) return;
     
-    const quantity = parseFloat(stockInItem.formData.quantity);
+    const quantity = roundQty(parseFloat(stockInItem.formData.quantity));
     if (isNaN(quantity) || quantity <= 0) {
       toast.error('Please enter a valid quantity greater than zero.');
       return;
@@ -3373,6 +4603,7 @@ export default function App() {
     const txId = `in_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
     const isDouble = String(stockInItem.item.size || '').includes('*');
     const unit = stockInItem.formData.unit || (isDouble ? 'GROSS' : 'KG');
+    const companyVal = String(stockInItem.formData.company || '').trim().toUpperCase();
 
     try {
       const success = await updateStock(
@@ -3397,13 +4628,14 @@ export default function App() {
             gsm: stockInItem.item.gsm,
             quantity: quantity,
             unit,
-            company: stockInItem.formData.company,
+            company: companyVal,
             invoice: stockInItem.formData.invoiceNo,
             storageLoc: stockInItem.formData.storageLocation,
             remarks: stockInItem.formData.remarks,
             timestamp: Timestamp.now()
           });
-          logAction(`Stock In: ${quantity} ${unit} of ${stockInItem.item.size}x${stockInItem.item.gsm} for ${stockInItem.formData.company}`);
+          persistBrandAndPreset(companyVal);
+          logAction(`Stock In: ${quantity} ${unit} of ${stockInItem.item.size}x${stockInItem.item.gsm} for ${companyVal}`);
           setStockInItem(null);
           toast.success(`Successfully added +${quantity} ${unit} to Main Inventory`);
         } catch (error) {
@@ -3473,7 +4705,7 @@ export default function App() {
       return;
     }
     
-    const quantity = parseFloat(stockOutItem.formData.quantity);
+    const quantity = roundQty(parseFloat(stockOutItem.formData.quantity));
     if (isNaN(quantity) || quantity <= 0) {
       toast.error('Please enter a valid quantity greater than zero.');
       return;
@@ -3489,14 +4721,21 @@ export default function App() {
         const rawStatus = (stockOutItem.formData.status || 'CUTTING').toString().toUpperCase();
         const pendingStatus = rawStatus === 'DELIVERED' ? 'CUTTING' : rawStatus;
         
-        // Ensure all fields are defined
+        // Ensure all fields are defined and support decimals
         const sheetsValue = stockOutItem.formData.sheets !== undefined && stockOutItem.formData.sheets !== '' 
-          ? parseInt(stockOutItem.formData.sheets) || 0 
+          ? parseQty(stockOutItem.formData.sheets)
           : 0;
         const workNameVal = stockOutItem.formData.workName || stockOutItem.item?.workName || '';
         const sizeVal = stockOutItem.item?.size || stockOutItem.formData.cuttingSize || '';
         const cutSizeVal = stockOutItem.formData.cuttingSize || sizeVal;
         const gsmVal = String(stockOutItem.item?.gsm || '').replace(/GSM/i, '').trim();
+        const codeUpper = String(stockOutItem.formData.itemCode || '').trim().toUpperCase();
+        const matchedPreset = codeUpper ? findPresetByItemCode(codeUpper) : null;
+        const companyVal = resolveCompanyForEntry({
+          company: stockOutItem.formData.company || matchedPreset?.company || '',
+          itemCode: codeUpper,
+          workName: workNameVal
+        });
 
         // 1. Add to pendingWorks
         await addDoc(collection(db, 'pendingWorks'), {
@@ -3506,8 +4745,8 @@ export default function App() {
           gsm: gsmVal,
           qty: quantity,
           unit,
-          company: stockOutItem.formData.company || '',
-          itemCode: stockOutItem.formData.itemCode || '',
+          company: companyVal,
+          itemCode: codeUpper,
           workName: workNameVal,
           cutSize: cutSizeVal,
           sheets: sheetsValue,
@@ -3516,6 +4755,18 @@ export default function App() {
           remarks: stockOutItem.formData.remarks || '',
           timestamp: Timestamp.now()
         });
+
+        persistBrandAndPreset(companyVal, {
+          itemCode: codeUpper,
+          workName: workNameVal,
+          unit,
+          cutSize: cutSizeVal,
+          priority: stockOutItem.formData.priority || 'Medium',
+          remarks: stockOutItem.formData.remarks || ''
+        });
+        if (companyVal) {
+          propagateCompanyToLogs(companyVal, codeUpper, workNameVal);
+        }
         
         logAction(`Stock out processed: ${workNameVal} (${quantity} ${unit})`);
         toast.success(`Deducted ${quantity} ${unit} from Main Inventory & added to Pending Works!`);
@@ -3647,6 +4898,9 @@ export default function App() {
       subTitle, 
       item: { 
         ...item,
+        origStock: parseQty(item.stock),
+        origSize: item.size,
+        origGsm: item.gsm,
         minQuantity: item.minQuantity || 100,
         remarks: item.remarks || ""
       } 
@@ -3656,22 +4910,93 @@ export default function App() {
   const handleSaveEdit = async () => {
     if (!editingItem) return;
     const { sectionTitle, subTitle, item } = editingItem;
+    const placement = resolveInventoryPlacement(item.size, item.gsm, sectionTitle);
+    if (!placement.size || !placement.gsm) {
+      toast.error('Please enter valid Size and GSM.');
+      return;
+    }
+
+    const nextSkuKey = normalizeSkuKey(placement.size, placement.gsm);
+    const origSkuKey = normalizeSkuKey(item.origSize ?? item.size, item.origGsm ?? item.gsm);
+
+    if (nextSkuKey !== origSkuKey) {
+      let hasCollision = false;
+      for (const sec of inventory) {
+        for (const sub of sec.subSections) {
+          if (sub.items.some((it: any) => it.id !== item.id && normalizeSkuKey(it.size, it.gsm) === nextSkuKey)) {
+            hasCollision = true;
+            break;
+          }
+        }
+        if (hasCollision) break;
+      }
+      if (hasCollision) {
+        toast.error(`SKU ${placement.size} (${placement.gsm} GSM) already exists in inventory.`);
+        return;
+      }
+    }
+
+    const nextStock = parseQty(item.stock);
+    const origStock = item.origStock !== undefined ? parseQty(item.origStock) : nextStock;
+    const nextMin = parseQty(item.minQuantity ?? 100);
+    const { origStock: _os, origSize: _osz, origGsm: _og, subTitle: _st, ...cleanItemFields } = item;
+    const updatedFields = {
+      ...cleanItemFields,
+      size: placement.size,
+      gsm: placement.gsm,
+      sectionTitle: placement.sectionTitle,
+      subSectionTitle: placement.subSectionTitle,
+      stock: nextStock,
+      minQuantity: nextMin,
+      isLow: nextStock < nextMin,
+      lastUpdated: Timestamp.now()
+    };
     
     try {
-      const q = query(
-        collection(db, 'inventory'), 
-        where('sectionTitle', '==', sectionTitle),
-        where('subSectionTitle', '==', subTitle),
-        where('size', '==', item.size)
-      );
-      const snapshot = await getDocs(q);
-      if (!snapshot.empty) {
-        await updateDoc(snapshot.docs[0].ref, {
-          ...item,
-          isLow: item.stock < (item.minQuantity || 100)
-        });
-        logAction(`Updated inventory item: ${item.size}x${item.gsm}`);
+      let updatedDocId = item.id;
+      if (item.id) {
+        await updateDoc(doc(db, 'inventory', item.id), updatedFields);
+      } else {
+        const q = query(
+          collection(db, 'inventory'), 
+          where('sectionTitle', '==', sectionTitle),
+          where('subSectionTitle', '==', subTitle),
+          where('size', '==', item.origSize || item.size)
+        );
+        const snapshot = await getDocs(q);
+        if (!snapshot.empty) {
+          updatedDocId = snapshot.docs[0].id;
+          await updateDoc(snapshot.docs[0].ref, updatedFields);
+        }
       }
+
+      const delta = roundQty(nextStock - origStock);
+      if (delta !== 0) {
+        try {
+          await addDoc(collection(db, 'stockAdjustments'), {
+            transactionId: `edit_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+            itemId: updatedDocId || '',
+            size: placement.size,
+            gsm: placement.gsm,
+            adjustmentType: delta > 0 ? 'INCREASE' : 'DECREASE',
+            quantity: Math.abs(delta),
+            signedAdjustment: delta,
+            unit: placement.size.includes('*') ? 'GROSS' : 'KG',
+            openingBalance: origStock,
+            closingBalance: nextStock,
+            date: new Date().toISOString().split('T')[0],
+            timestamp: Timestamp.now(),
+            user: userName || auth.currentUser?.displayName || 'Admin',
+            remarks: item.remarks || 'Manual Inventory Edit',
+            source: 'MANUAL_EDIT'
+          });
+        } catch (auditErr) {
+          console.warn('Failed to log manual edit adjustment:', auditErr);
+        }
+      }
+
+      logAction(`Updated inventory item: ${placement.size}x${placement.gsm} (Stock: ${nextStock})`);
+      toast.success(`Updated ${placement.size} (${placement.gsm} GSM)`);
       setEditingItem(null);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'inventory');
@@ -3679,19 +5004,17 @@ export default function App() {
   };
 
   const handleAddSku = async () => {
-    if (!newSkuSize) return;
+    const placement = resolveInventoryPlacement(newSkuSize, newSkuGsm, newSkuSection !== 'AUTO' ? newSkuSection : undefined);
+    if (!placement.size || !placement.gsm) {
+      toast.error('Please enter both Size and GSM.');
+      return;
+    }
 
-    // Prevent duplicate entries
-    const searchSize = String(newSkuSize).trim().toLowerCase();
-    const searchGsm = String(newSkuGsm).trim().toLowerCase();
-    
+    const searchKey = normalizeSkuKey(placement.size, placement.gsm);
     let isDuplicate = false;
     for (const section of inventory) {
       for (const sub of section.subSections) {
-        if (sub.items.some((item: any) => 
-          String(item.size).trim().toLowerCase() === searchSize && 
-          String(item.gsm).trim().toLowerCase() === searchGsm
-        )) {
+        if (sub.items.some((item: any) => normalizeSkuKey(item.size, item.gsm) === searchKey)) {
           isDuplicate = true;
           break;
         }
@@ -3700,84 +5023,94 @@ export default function App() {
     }
 
     if (isDuplicate) {
-      toast.error(`SKU ${newSkuSize} (${newSkuGsm} GSM) already exists in inventory.`);
+      toast.error(`SKU ${placement.size} (${placement.gsm} GSM) already exists in inventory.`);
       return;
     }
-    
+
+    const parsedInitialStock = parseQty(newSkuStock);
     const newItem = {
-      size: newSkuSize,
-      gsm: newSkuGsm,
-      stock: parseInt(newSkuStock) || 0,
-      isLow: (parseInt(newSkuStock) || 0) < 100,
+      size: placement.size,
+      gsm: placement.gsm,
+      stock: parsedInitialStock,
+      isLow: parsedInitialStock < 100,
       minQuantity: 100,
       remarks: ""
     };
 
-    // Find section from dynamic inventory state
-    const cleanGsm = newSkuGsm.toUpperCase().replace('GSM', '').trim();
-    const section = inventory.find(s => {
-      const titleParts = s.title.toUpperCase().replace('GSM', '').replace('SECTION', '').trim().split(/[\s&]+/);
-      return titleParts.includes(cleanGsm);
-    });
-    const targetSection = section ? section.title : `${newSkuGsm.toUpperCase().includes('GSM') ? newSkuGsm.toUpperCase() : newSkuGsm.toUpperCase() + ' GSM'} SECTION`;
-
-    // Find appropriate subsection Title
-    let targetSubSection = "SINGLE SIZE"; 
-    if (section) {
-        if (newSkuSize.includes('*')) {
-            // Try to find a subsection title that is likely "double", otherwise default
-            const dSub = section.subSections.find((ss: any) => ss.title.toUpperCase().includes("DOUBLE"));
-            targetSubSection = dSub ? dSub.title : "DOUBLE SIZE";
-        } else {
-            // Try to find a subsection title that is NOT "double", otherwise default
-            const sSub = section.subSections.find((ss: any) => !ss.title.toUpperCase().includes("DOUBLE"));
-            targetSubSection = sSub ? sSub.title : "SINGLE SIZE";
-        }
-    } else {
-        targetSubSection = newSkuSize.includes('*') ? "DOUBLE SIZE" : "SINGLE SIZE";
-    }
-
     try {
-      await addDoc(collection(db, 'inventory'), {
+      const createdRef = await addDoc(collection(db, 'inventory'), {
         ...newItem,
-        sectionTitle: targetSection,
-        subSectionTitle: targetSubSection,
-        timestamp: Timestamp.now()
+        sectionTitle: placement.sectionTitle,
+        subSectionTitle: placement.subSectionTitle,
+        timestamp: Timestamp.now(),
+        lastUpdated: Timestamp.now()
       });
-      logAction(`Added new SKU: ${newSkuSize}x${newSkuGsm}`);
+
+      if (parsedInitialStock !== 0) {
+        try {
+          await addDoc(collection(db, 'stockAdjustments'), {
+            transactionId: `new_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+            itemId: createdRef.id,
+            size: placement.size,
+            gsm: placement.gsm,
+            adjustmentType: parsedInitialStock >= 0 ? 'INCREASE' : 'DECREASE',
+            quantity: Math.abs(parsedInitialStock),
+            signedAdjustment: parsedInitialStock,
+            unit: placement.size.includes('*') ? 'GROSS' : 'KG',
+            openingBalance: 0,
+            closingBalance: parsedInitialStock,
+            date: new Date().toISOString().split('T')[0],
+            timestamp: Timestamp.now(),
+            user: userName || auth.currentUser?.displayName || 'Admin',
+            remarks: 'Initial SKU stock',
+            source: 'NEW_SKU'
+          });
+        } catch (auditErr) {
+          console.warn('Failed to log NEW_SKU adjustment:', auditErr);
+        }
+      }
+
+      logAction(`Added new SKU: ${placement.size}x${placement.gsm} into ${placement.sectionTitle}`);
+      toast.success(`Added ${placement.size} (${placement.gsm} GSM) to ${placement.sectionTitle}`);
       setShowNewSkuForm(false);
       setNewSkuSize('');
       setNewSkuStock('0');
-      setNewSkuGsm('');
+      setNewSkuSection('AUTO');
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'inventory');
     }
   };
 
   const getStockAtDate = (itemSize: string, itemGsm: string, targetDate: string) => {
-    // Find current stock
+    const targetKey = normalizeSkuKey(itemSize, itemGsm);
     let currentStock = 0;
     for (const section of inventory) {
       for (const sub of section.subSections) {
         for (const item of sub.items) {
-          if (item.size === itemSize && item.gsm === itemGsm) {
-            currentStock = item.stock;
+          if (normalizeSkuKey(item.size, item.gsm) === targetKey) {
+            currentStock = Number(item.stock) || 0;
             break;
           }
         }
       }
     }
 
-    // Adjust for movements after targetDate (inclusive)
-    const afterIn = stockInLogs
-      .filter(log => log.size === itemSize && log.gsm === itemGsm && log.date >= targetDate)
-      .reduce((sum, log) => sum + (log.quantity || 0), 0);
-    
-    const afterOut = stockOutLogs
-      .filter(log => log.size === itemSize && log.gsm === itemGsm && log.date >= targetDate)
-      .reduce((sum, log) => sum + (log.out || 0), 0);
+    const inSource = monthStockInLogs.length > 0 && targetDate >= currentMonthStartStr ? monthStockInLogs : stockInLogs;
+    const outSource = monthStockOutLogs.length > 0 && targetDate >= currentMonthStartStr ? monthStockOutLogs : stockOutLogs;
 
-    return currentStock - afterIn + afterOut;
+    const afterIn = inSource
+      .filter(log => normalizeSkuKey(log.size, log.gsm) === targetKey && log.date >= targetDate)
+      .reduce((sum, log) => sum + parseQty(log.quantity), 0);
+    
+    const afterOut = outSource
+      .filter(log => normalizeSkuKey(log.size, log.gsm) === targetKey && log.date >= targetDate)
+      .reduce((sum, log) => sum + parseQty(log.out), 0);
+
+    const afterPending = pendingWorks
+      .filter(w => normalizeSkuKey(w.size, w.gsm) === targetKey && w.date >= targetDate && w.status !== 'CANCELLED')
+      .reduce((sum, w) => sum + parseQty(w.qty), 0);
+
+    return roundQty(currentStock - afterIn + afterOut + afterPending);
   };
 
   const handleExportXLSX = () => {
@@ -4017,11 +5350,11 @@ export default function App() {
     ), 0
   );
 
-  const totalStock = inventory.reduce((acc, section) => 
+  const totalStock = roundQty(inventory.reduce((acc, section) => 
     acc + section.subSections.reduce((sacc, sub) => 
-      sacc + sub.items.reduce((isacc, item) => isacc + item.stock, 0), 0
+      sacc + sub.items.reduce((isacc, item) => isacc + (Number(item.stock) || 0), 0), 0
     ), 0
-  );
+  ));
 
   const searchTerm = (quickTrackerHistorySearch || '').toLowerCase();
   const filteredQuickTrackerHistory = quickTrackerHistory.filter(entry => {
@@ -4037,83 +5370,297 @@ export default function App() {
     return matchesSearch && matchesDate;
   });
 
-  const searchLogQueryLower = (searchLogQuery || '').toLowerCase();
-  const filteredLogs = stockInLogs.filter(log => {
-    const matchesSearch = 
-      (log.size || '').toLowerCase().includes(searchLogQueryLower) ||
-      (log.company || '').toLowerCase().includes(searchLogQueryLower) ||
-      (log.invoice || '').toLowerCase().includes(searchLogQueryLower) ||
-      (log.month || '').toLowerCase().includes(searchLogQueryLower);
+  const filteredLogs = useMemo(() => {
+    if (!hasActiveStockInFilter) return stockInPageLogs;
 
-    const matchesFilters = 
-      formatDate(log.date || '').toLowerCase().includes((logFilters.date || '').toLowerCase()) &&
-      (log.month || '').toLowerCase().includes((logFilters.month || '').toLowerCase()) &&
-      (log.size || '').toLowerCase().includes((logFilters.size || '').toLowerCase()) &&
-      (log.gsm?.toString() || '').toLowerCase().includes((logFilters.gsm || '').toLowerCase()) &&
-      (log.quantity?.toString() || '').toLowerCase().includes((logFilters.quantity || '').toLowerCase()) &&
-      (log.company || '').toLowerCase().includes((logFilters.company || '').toLowerCase()) &&
-      (log.invoice || '').toLowerCase().includes((logFilters.invoice || '').toLowerCase()) &&
-      (log.storageLoc || '').toLowerCase().includes((logFilters.storageLoc || '').toLowerCase()) &&
-      (log.remarks || '').toLowerCase().includes((logFilters.remarks || '').toLowerCase());
+    const pool = stockInSearchPool || stockInPageLogs;
+    const searchLogQueryLower = (deferredStockInSearch || '').toLowerCase();
+    return pool.filter(log => {
+      const matchesSearch = 
+        (log.size || '').toLowerCase().includes(searchLogQueryLower) ||
+        (log.company || '').toLowerCase().includes(searchLogQueryLower) ||
+        (log.invoice || '').toLowerCase().includes(searchLogQueryLower) ||
+        (log.month || '').toLowerCase().includes(searchLogQueryLower);
 
-    return matchesSearch && matchesFilters;
-  });
+      const matchesFilters = 
+        (log._fmtDate || formatDate(log.date || '')).toLowerCase().includes((deferredStockInFilters.date || '').toLowerCase()) &&
+        (log.month || '').toLowerCase().includes((deferredStockInFilters.month || '').toLowerCase()) &&
+        (log.size || '').toLowerCase().includes((deferredStockInFilters.size || '').toLowerCase()) &&
+        (log.gsm?.toString() || '').toLowerCase().includes((deferredStockInFilters.gsm || '').toLowerCase()) &&
+        (log.quantity?.toString() || '').toLowerCase().includes((deferredStockInFilters.quantity || '').toLowerCase()) &&
+        (log.company || '').toLowerCase().includes((deferredStockInFilters.company || '').toLowerCase()) &&
+        (log.invoice || '').toLowerCase().includes((deferredStockInFilters.invoice || '').toLowerCase()) &&
+        (log.storageLoc || '').toLowerCase().includes((deferredStockInFilters.storageLoc || '').toLowerCase()) &&
+        (log.remarks || '').toLowerCase().includes((deferredStockInFilters.remarks || '').toLowerCase());
 
-  const searchStockOutLogQueryLower = (searchStockOutLogQuery || '').toLowerCase();
-  const filteredOutLogs = stockOutLogs.filter(log => {
-    const matchesSearch = 
-      (log.workName || '').toLowerCase().includes(searchStockOutLogQueryLower) ||
-      (log.company || '').toLowerCase().includes(searchStockOutLogQueryLower) ||
-      (log.itemCode || '').toLowerCase().includes(searchStockOutLogQueryLower);
+      return matchesSearch && matchesFilters;
+    });
+  }, [hasActiveStockInFilter, stockInPageLogs, stockInSearchPool, deferredStockInSearch, deferredStockInFilters]);
 
-    const matchesFilters = 
-      formatDate(log.date || '').toLowerCase().includes((stockOutFilters.date || '').toLowerCase()) &&
-      (log.size || '').toLowerCase().includes((stockOutFilters.size || '').toLowerCase()) &&
-      (log.gsm?.toString() || '').toLowerCase().includes((stockOutFilters.gsm || '').toLowerCase()) &&
-      (log.out?.toString() || '').toLowerCase().includes((stockOutFilters.out || '').toLowerCase()) &&
-      (log.unit || '').toLowerCase().includes((stockOutFilters.unit || '').toLowerCase()) &&
-      (log.itemCode || '').toLowerCase().includes((stockOutFilters.itemCode || '').toLowerCase()) &&
-      (log.workName || '').toLowerCase().includes((stockOutFilters.workName || '').toLowerCase()) &&
-      (log.cutSize || '').toLowerCase().includes((stockOutFilters.cutSize || '').toLowerCase()) &&
-      (log.sheets?.toString() || '').toLowerCase().includes((stockOutFilters.sheets || '').toLowerCase()) &&
-      (log.status || '').toLowerCase().includes((stockOutFilters.status || '').toLowerCase()) &&
-      formatDate(log.deliveryDate || log.date || '').toLowerCase().includes((stockOutFilters.deliveryDate || '').toLowerCase()) &&
-      (log.vehicle || '').toLowerCase().includes((stockOutFilters.vehicle || '').toLowerCase()) &&
-      (log.location || '').toLowerCase().includes((stockOutFilters.location || '').toLowerCase()) &&
-      (log.remarks || '').toLowerCase().includes((logFilters.remarks || '').toLowerCase());
+  const visibleInLogs = useMemo(() => {
+    if (!hasActiveStockInFilter) return stockInPageLogs;
+    const start = stockInCurrentPage * stockInPageSize;
+    return filteredLogs.slice(start, start + stockInPageSize);
+  }, [hasActiveStockInFilter, stockInPageLogs, filteredLogs, stockInCurrentPage, stockInPageSize]);
 
-    return matchesSearch && matchesFilters;
-  });
+  const handleStockInNextPage = useCallback(() => {
+    if (hasActiveStockInFilter) {
+      if ((stockInCurrentPage + 1) * stockInPageSize < filteredLogs.length) {
+        setStockInCurrentPage(prev => prev + 1);
+      }
+      return;
+    }
+    if (!stockInHasNextPage || !stockInLastDoc || stockInPageLoading) return;
+    setStockInPageCursors(prev => {
+      const next = prev.slice(0, stockInCurrentPage);
+      next[stockInCurrentPage] = stockInLastDoc;
+      return next;
+    });
+    setStockInCurrentPage(prev => prev + 1);
+  }, [hasActiveStockInFilter, stockInCurrentPage, stockInPageSize, filteredLogs.length, stockInHasNextPage, stockInLastDoc, stockInPageLoading]);
 
-  const searchPendingQueryLower = (searchPendingQuery || '').toLowerCase();
-  const filteredPendingWorks = pendingWorks.filter(work => {
-    const matchesSearch = 
-      (work.workName || '').toLowerCase().includes(searchPendingQueryLower) ||
-      (work.company || '').toLowerCase().includes(searchPendingQueryLower) ||
-      (work.itemCode || '').toLowerCase().includes(searchPendingQueryLower) ||
-      (work.size || '').toLowerCase().includes(searchPendingQueryLower);
+  const handleStockInPrevPage = useCallback(() => {
+    if (stockInCurrentPage === 0 || (!hasActiveStockInFilter && stockInPageLoading)) return;
+    setStockInCurrentPage(prev => Math.max(0, prev - 1));
+  }, [stockInCurrentPage, hasActiveStockInFilter, stockInPageLoading]);
 
-    const matchesFilters = 
-      formatDate(work.date || '').toLowerCase().includes((pendingWorksFilters.date || '').toLowerCase()) &&
-      (work.size || '').toLowerCase().includes((pendingWorksFilters.size || '').toLowerCase()) &&
-      (work.gsm?.toString() || '').toLowerCase().includes((pendingWorksFilters.gsm || '').toLowerCase()) &&
-      (work.qty?.toString() || '').toLowerCase().includes((pendingWorksFilters.qty || '').toLowerCase()) &&
-      (work.company || '').toLowerCase().includes((pendingWorksFilters.company || '').toLowerCase()) &&
-      (work.itemCode || '').toLowerCase().includes((pendingWorksFilters.itemCode || '').toLowerCase()) &&
-      (work.workName || '').toLowerCase().includes((pendingWorksFilters.workName || '').toLowerCase()) &&
-      (work.status || '').toLowerCase().includes((pendingWorksFilters.status || '').toLowerCase()) &&
-      (work.remarks || '').toLowerCase().includes((pendingWorksFilters.remarks || '').toLowerCase());
+  const handleStockInFirstPage = useCallback(() => {
+    setStockInCurrentPage(0);
+    setStockInPageCursors([]);
+  }, []);
 
-    return matchesSearch && matchesFilters;
-  });
+  const handleStockInPageSizeChange = useCallback((newSize: number) => {
+    setStockInPageSize(newSize);
+    setStockInCurrentPage(0);
+    setStockInPageCursors([]);
+  }, []);
 
-  const handleExportStockInXLSX = () => {
+  const enrichedStockOutPageLogs = useMemo(() => {
+    return stockOutPageLogs.map(log => {
+      const resolved = resolveCompanyForEntry(log);
+      return resolved && resolved !== log.company ? { ...log, company: resolved } : log;
+    });
+  }, [stockOutPageLogs, resolveCompanyForEntry]);
+
+  const enrichedStockOutSearchPool = useMemo(() => {
+    if (!stockOutSearchPool) return null;
+    return stockOutSearchPool.map(log => {
+      const resolved = resolveCompanyForEntry(log);
+      return resolved && resolved !== log.company ? { ...log, company: resolved } : log;
+    });
+  }, [stockOutSearchPool, resolveCompanyForEntry]);
+
+  const filteredOutLogs = useMemo(() => {
+    if (!hasActiveStockOutFilter) return enrichedStockOutPageLogs;
+
+    const pool = enrichedStockOutSearchPool || enrichedStockOutPageLogs;
+    const qLower = (deferredStockOutSearch || '').toLowerCase();
+    const fDate = (deferredStockOutFilters.date || '').toLowerCase();
+    const fSize = (deferredStockOutFilters.size || '').toLowerCase();
+    const fGsm = (deferredStockOutFilters.gsm || '').toLowerCase();
+    const fOut = (deferredStockOutFilters.out || '').toLowerCase();
+    const fUnit = (deferredStockOutFilters.unit || '').toLowerCase();
+    const fCompany = (deferredStockOutFilters.company || '').toLowerCase();
+    const fItemCode = (deferredStockOutFilters.itemCode || '').toLowerCase();
+    const fWorkName = (deferredStockOutFilters.workName || '').toLowerCase();
+    const fCutSize = (deferredStockOutFilters.cutSize || '').toLowerCase();
+    const fSheets = (deferredStockOutFilters.sheets || '').toLowerCase();
+    const fStatus = (deferredStockOutFilters.status || '').toLowerCase();
+    const fDelivery = (deferredStockOutFilters.deliveryDate || '').toLowerCase();
+    const fVehicle = (deferredStockOutFilters.vehicle || '').toLowerCase();
+    const fLocation = (deferredStockOutFilters.location || '').toLowerCase();
+    const fRemarks = (deferredStockOutFilters.remarks || '').toLowerCase();
+
+    const hasSearch = qLower.length > 0;
+
+    return pool.filter(log => {
+      if (hasSearch) {
+        const matchesSearch =
+          (log.workName || '').toLowerCase().includes(qLower) ||
+          (log.company || '').toLowerCase().includes(qLower) ||
+          (log.itemCode || '').toLowerCase().includes(qLower);
+        if (!matchesSearch) return false;
+      }
+      if (fDate && !log._fmtDate.toLowerCase().includes(fDate)) return false;
+      if (fSize && !(log.size || '').toLowerCase().includes(fSize)) return false;
+      if (fGsm && !(log.gsm?.toString() || '').toLowerCase().includes(fGsm)) return false;
+      if (fOut && !(log.out?.toString() || '').toLowerCase().includes(fOut)) return false;
+      if (fUnit && !(log.unit || '').toLowerCase().includes(fUnit)) return false;
+      if (fCompany && !(log.company || '').toLowerCase().includes(fCompany)) return false;
+      if (fItemCode && !(log.itemCode || '').toLowerCase().includes(fItemCode)) return false;
+      if (fWorkName && !(log.workName || '').toLowerCase().includes(fWorkName)) return false;
+      if (fCutSize && !(log.cutSize || '').toLowerCase().includes(fCutSize)) return false;
+      if (fSheets && !(log.sheets?.toString() || '').toLowerCase().includes(fSheets)) return false;
+      if (fStatus && !(log.status || '').toLowerCase().includes(fStatus)) return false;
+      if (fDelivery && !log._fmtDeliveryDate.toLowerCase().includes(fDelivery)) return false;
+      if (fVehicle && !(log.vehicle || '').toLowerCase().includes(fVehicle)) return false;
+      if (fLocation && !(log.location || '').toLowerCase().includes(fLocation)) return false;
+      if (fRemarks && !(log.remarks || '').toLowerCase().includes(fRemarks)) return false;
+      return true;
+    });
+  }, [hasActiveStockOutFilter, enrichedStockOutPageLogs, enrichedStockOutSearchPool, deferredStockOutSearch, deferredStockOutFilters]);
+
+  const visibleOutLogs = useMemo(() => {
+    if (!hasActiveStockOutFilter) return enrichedStockOutPageLogs;
+    const start = stockOutCurrentPage * stockOutPageSize;
+    return filteredOutLogs.slice(start, start + stockOutPageSize);
+  }, [hasActiveStockOutFilter, enrichedStockOutPageLogs, filteredOutLogs, stockOutCurrentPage, stockOutPageSize]);
+
+  const handleStockOutNextPage = useCallback(() => {
+    if (hasActiveStockOutFilter) {
+      if ((stockOutCurrentPage + 1) * stockOutPageSize < filteredOutLogs.length) {
+        setStockOutCurrentPage(prev => prev + 1);
+      }
+      return;
+    }
+    if (!stockOutHasNextPage || !stockOutLastDoc || stockOutPageLoading) return;
+    setStockOutPageCursors(prev => {
+      const next = prev.slice(0, stockOutCurrentPage);
+      next[stockOutCurrentPage] = stockOutLastDoc;
+      return next;
+    });
+    setStockOutCurrentPage(prev => prev + 1);
+  }, [hasActiveStockOutFilter, stockOutCurrentPage, stockOutPageSize, filteredOutLogs.length, stockOutHasNextPage, stockOutLastDoc, stockOutPageLoading]);
+
+  const handleStockOutPrevPage = useCallback(() => {
+    if (stockOutCurrentPage === 0 || (!hasActiveStockOutFilter && stockOutPageLoading)) return;
+    setStockOutCurrentPage(prev => Math.max(0, prev - 1));
+  }, [stockOutCurrentPage, hasActiveStockOutFilter, stockOutPageLoading]);
+
+  const handleStockOutFirstPage = useCallback(() => {
+    setStockOutCurrentPage(0);
+    setStockOutPageCursors([]);
+  }, []);
+
+  const handleStockOutPageSizeChange = useCallback((newSize: number) => {
+    setStockOutPageSize(newSize);
+    setStockOutCurrentPage(0);
+    setStockOutPageCursors([]);
+  }, []);
+
+  const handleEditStockOutLog = useCallback((log: any) => {
+    setEditingStockOutLog({
+      ...log,
+      company: resolveCompanyForEntry(log)
+    });
+  }, [resolveCompanyForEntry]);
+
+  const handleDeleteStockOutLog = useCallback((log: any) => {
+    const qtyToRestore = parseQty(log.out);
+    const shouldRestore = log.status !== 'CANCELLED' && qtyToRestore > 0;
+    setConfirmModal({
+      isOpen: true,
+      title: 'Delete Log',
+      message: shouldRestore
+        ? `Are you sure you want to delete this stock out log? This will restore +${formatDisplayQty(qtyToRestore)} units of ${log.size} (${log.gsm} GSM) back to Main Inventory.`
+        : 'Are you sure you want to delete this stock out log?',
+      onConfirm: async () => {
+        try {
+          if (shouldRestore) {
+            await applyStockAdjustment({
+              size: log.size,
+              gsm: log.gsm,
+              delta: qtyToRestore,
+              force: true,
+              source: 'STOCK_OUT_DELETE',
+              remarks: `Deleted stock out log (${log.workName || ''})`,
+              unit: log.unit
+            });
+          }
+          await deleteDoc(doc(db, 'stockOutLogs', log.id));
+          setStockOutCountRefreshKey(k => k + 1);
+          logAction(`Deleted stock out log for ${log.workName}${shouldRestore ? ` (+${qtyToRestore} restored)` : ''}`);
+          toast.success(shouldRestore ? `Log deleted & +${formatDisplayQty(qtyToRestore)} restored to inventory` : 'Log deleted successfully');
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `stockOutLogs/${log.id}`);
+        }
+      }
+    });
+  }, []);
+
+  const handleDeleteStockInLog = useCallback((log: any) => {
+    const qtyToDeduct = parseQty(log.quantity);
+    setConfirmModal({
+      isOpen: true,
+      title: 'Delete Stock In Log',
+      message: qtyToDeduct > 0
+        ? `Are you sure you want to delete this log? This will deduct -${formatDisplayQty(qtyToDeduct)} units of ${log.size} (${log.gsm} GSM) from Main Inventory.`
+        : 'Are you sure you want to delete this log? This action cannot be undone.',
+      onConfirm: async () => {
+        try {
+          if (qtyToDeduct > 0) {
+            await applyStockAdjustment({
+              size: log.size,
+              gsm: log.gsm,
+              delta: -qtyToDeduct,
+              force: true,
+              source: 'STOCK_IN_DELETE',
+              remarks: `Deleted stock in log (${log.invoice || log.company || ''})`,
+              unit: log.unit
+            });
+          }
+          await deleteDoc(doc(db, 'stockInLogs', log.id));
+          setStockInCountRefreshKey(k => k + 1);
+          logAction(`Deleted stock in log: ${log.size}x${log.gsm}${qtyToDeduct > 0 ? ` (-${qtyToDeduct} adjusted)` : ''}`);
+          toast.success(qtyToDeduct > 0 ? `Log deleted & -${formatDisplayQty(qtyToDeduct)} adjusted from inventory` : 'Log deleted successfully');
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `stockInLogs/${log.id}`);
+        }
+      }
+    });
+  }, []);
+
+  const filteredPendingWorks = useMemo(() => {
+    const searchPendingQueryLower = (searchPendingQuery || '').toLowerCase();
+    return pendingWorks
+      .map(work => {
+        const resolved = resolveCompanyForEntry(work);
+        return resolved && resolved !== work.company ? { ...work, company: resolved } : work;
+      })
+      .filter(work => {
+        const matchesSearch = 
+          (work.workName || '').toLowerCase().includes(searchPendingQueryLower) ||
+          (work.company || '').toLowerCase().includes(searchPendingQueryLower) ||
+          (work.itemCode || '').toLowerCase().includes(searchPendingQueryLower) ||
+          (work.size || '').toLowerCase().includes(searchPendingQueryLower);
+
+        const matchesFilters = 
+          formatDate(work.date || '').toLowerCase().includes((pendingWorksFilters.date || '').toLowerCase()) &&
+          (work.size || '').toLowerCase().includes((pendingWorksFilters.size || '').toLowerCase()) &&
+          (work.gsm?.toString() || '').toLowerCase().includes((pendingWorksFilters.gsm || '').toLowerCase()) &&
+          (work.qty?.toString() || '').toLowerCase().includes((pendingWorksFilters.qty || '').toLowerCase()) &&
+          (work.company || '').toLowerCase().includes((pendingWorksFilters.company || '').toLowerCase()) &&
+          (work.itemCode || '').toLowerCase().includes((pendingWorksFilters.itemCode || '').toLowerCase()) &&
+          (work.workName || '').toLowerCase().includes((pendingWorksFilters.workName || '').toLowerCase()) &&
+          (work.status || '').toLowerCase().includes((pendingWorksFilters.status || '').toLowerCase()) &&
+          (work.remarks || '').toLowerCase().includes((pendingWorksFilters.remarks || '').toLowerCase());
+
+        return matchesSearch && matchesFilters;
+      });
+  }, [pendingWorks, searchPendingQuery, pendingWorksFilters, resolveCompanyForEntry]);
+
+  const fetchStockInLogsForExport = async () => {
     const today = new Date().toISOString().split('T')[0];
-    const sourceData = exportPeriod === 'current' 
-      ? stockInLogs.filter(log => log.date === today)
-      : stockInLogs.filter(log => log.date >= exportStartDate && log.date <= exportEndDate);
+    try {
+      const exportQ = exportPeriod === 'current'
+        ? query(collection(db, 'stockInLogs'), where('date', '==', today))
+        : query(collection(db, 'stockInLogs'), where('date', '>=', exportStartDate), where('date', '<=', exportEndDate));
+      const snap = await getDocs(exportQ);
+      const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      return docs.sort((a: any, b: any) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'stockInLogs');
+      return exportPeriod === 'current'
+        ? stockInLogs.filter(log => log.date === today)
+        : stockInLogs.filter(log => log.date >= exportStartDate && log.date <= exportEndDate);
+    }
+  };
 
-    const data = sourceData.map(log => ({
+  const handleExportStockInXLSX = async () => {
+    const today = new Date().toISOString().split('T')[0];
+    const sourceData = await fetchStockInLogsForExport();
+
+    const data = sourceData.map((log: any) => ({
       'DATE': log.date,
       'MONTH': log.month,
       'SIZE': log.size,
@@ -4134,11 +5681,9 @@ export default function App() {
     XLSX.writeFile(wb, fileName);
   };
 
-  const handleExportStockInPDF = () => {
+  const handleExportStockInPDF = async () => {
     const today = new Date().toISOString().split('T')[0];
-    const sourceData = exportPeriod === 'current' 
-      ? stockInLogs.filter(log => log.date === today)
-      : stockInLogs.filter(log => log.date >= exportStartDate && log.date <= exportEndDate);
+    const sourceData = await fetchStockInLogsForExport();
 
     const doc = new jsPDF('l', 'mm', 'a4');
     doc.setFontSize(18);
@@ -4147,7 +5692,7 @@ export default function App() {
       : `STOCK IN LOGS (${formatDate(exportStartDate)} to ${formatDate(exportEndDate)})`;
     doc.text(title, 14, 15);
     
-    const tableData = sourceData.map(log => [
+    const tableData = sourceData.map((log: any) => [
       log.date,
       log.month,
       log.size,
@@ -4174,18 +5719,38 @@ export default function App() {
     doc.save(fileName);
   };
 
-  const handleExportStockOutXLSX = () => {
+  const fetchStockOutLogsForExport = async () => {
     const today = new Date().toISOString().split('T')[0];
-    const sourceData = exportPeriod === 'current' 
-      ? stockOutLogs.filter(log => log.date === today)
-      : stockOutLogs.filter(log => log.date >= exportStartDate && log.date <= exportEndDate);
+    try {
+      const exportQ = exportPeriod === 'current'
+        ? query(collection(db, 'stockOutLogs'), where('date', '==', today))
+        : query(collection(db, 'stockOutLogs'), where('date', '>=', exportStartDate), where('date', '<=', exportEndDate));
+      const snap = await getDocs(exportQ);
+      const docs = snap.docs.map(d => {
+        const item = { id: d.id, ...d.data() } as any;
+        return { ...item, company: resolveCompanyForEntry(item) };
+      });
+      return docs.sort((a: any, b: any) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'stockOutLogs');
+      const fallback = exportPeriod === 'current'
+        ? stockOutLogs.filter(log => log.date === today)
+        : stockOutLogs.filter(log => log.date >= exportStartDate && log.date <= exportEndDate);
+      return fallback.map(item => ({ ...item, company: resolveCompanyForEntry(item) }));
+    }
+  };
 
-    const data = sourceData.map(log => ({
+  const handleExportStockOutXLSX = async () => {
+    const today = new Date().toISOString().split('T')[0];
+    const sourceData = await fetchStockOutLogsForExport();
+
+    const data = sourceData.map((log: any) => ({
       'DATE': log.date,
       'SIZE': log.size,
       'GSM': log.gsm,
       'OUT': log.out,
       'UNIT': log.unit,
+      'COMPANY': log.company,
       'ITEM CODE': log.itemCode,
       'WORK NAME': log.workName,
       'CUT SIZE': log.cutSize,
@@ -4206,11 +5771,9 @@ export default function App() {
     XLSX.writeFile(wb, fileName);
   };
 
-  const handleExportStockOutPDF = () => {
+  const handleExportStockOutPDF = async () => {
     const today = new Date().toISOString().split('T')[0];
-    const sourceData = exportPeriod === 'current' 
-      ? stockOutLogs.filter(log => log.date === today)
-      : stockOutLogs.filter(log => log.date >= exportStartDate && log.date <= exportEndDate);
+    const sourceData = await fetchStockOutLogsForExport();
 
     const doc = new jsPDF('l', 'mm', 'a4');
     doc.setFontSize(18);
@@ -4219,12 +5782,13 @@ export default function App() {
       : `STOCK OUT LOGS (${formatDate(exportStartDate)} to ${formatDate(exportEndDate)})`;
     doc.text(title, 14, 15);
     
-    const tableData = sourceData.map(log => [
+    const tableData = sourceData.map((log: any) => [
       log.date,
       log.size,
       log.gsm,
       log.out,
       log.unit,
+      log.company,
       log.itemCode,
       log.workName,
       log.cutSize,
@@ -4237,7 +5801,7 @@ export default function App() {
     ]);
 
     autoTable(doc, {
-      head: [['DATE', 'SIZE', 'GSM', 'OUT', 'UNIT', 'ITEM CODE', 'WORK NAME', 'CUT SIZE', 'SHEETS', 'STATUS', 'DELIVERY DATE', 'VEHICLE', 'LOCATION', 'REMARKS']],
+      head: [['DATE', 'SIZE', 'GSM', 'OUT', 'UNIT', 'COMPANY', 'ITEM CODE', 'WORK NAME', 'CUT SIZE', 'SHEETS', 'STATUS', 'DELIVERY DATE', 'VEHICLE', 'LOCATION', 'REMARKS']],
       body: tableData,
       startY: 20,
       theme: 'grid',
@@ -4262,7 +5826,7 @@ export default function App() {
       'SIZE': work.size,
       'GSM': work.gsm,
       'QTY': work.qty,
-      'COMPANY': work.company,
+      'COMPANY': resolveCompanyForEntry(work),
       'ITEM CODE': work.itemCode,
       'WORK NAME': work.workName,
       'CUT SIZE': work.cutSize,
@@ -4299,7 +5863,7 @@ export default function App() {
       work.size,
       work.gsm,
       work.qty,
-      work.company,
+      resolveCompanyForEntry(work),
       work.itemCode,
       work.workName,
       work.cutSize,
@@ -4415,11 +5979,13 @@ export default function App() {
   };
 
   const handleExportDemandForecastXLSX = () => {
-    exportForecastEngineToXLSX(stockOutLogs, inventory, forecastMonth, forecastYear);
+    const sourceLogs = forecastStockOutLogs.length > 0 ? forecastStockOutLogs : stockOutLogs;
+    exportForecastEngineToXLSX(sourceLogs, inventory, forecastMonth, forecastYear);
   };
 
   const handleExportDemandForecastPDF = () => {
-    exportForecastEngineToPDF(stockOutLogs, inventory, forecastMonth, forecastYear);
+    const sourceLogs = forecastStockOutLogs.length > 0 ? forecastStockOutLogs : stockOutLogs;
+    exportForecastEngineToPDF(sourceLogs, inventory, forecastMonth, forecastYear);
   };
 
   const currentSelectedEntry = selectedQuickTrackerItem ? (() => {
@@ -4435,9 +6001,9 @@ export default function App() {
       {activeTab === 'Admin Panel' && (
         <div className="fixed bottom-6 right-6 z-[100] space-y-3 pointer-events-none">
           <AnimatePresence>
-            {notifications.map((notification) => (
+            {notifications.map((notification, idx) => (
               <motion.div
-                key={notification.id}
+                key={notification.id ? `${notification.id}-${idx}` : `notif_${idx}`}
                 initial={{ opacity: 0, x: 50, scale: 0.9 }}
                 animate={{ opacity: 1, x: 0, scale: 1 }}
                 exit={{ opacity: 0, x: 20, scale: 0.9 }}
@@ -4782,7 +6348,6 @@ export default function App() {
 
         {/* Main Content */}
         <main className="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 pb-20 lg:pb-6 custom-scrollbar">
-        <AnimatePresence initial={false}>
           {activeTab === 'Dashboard' && (
             <motion.div
               key="dashboard"
@@ -4798,15 +6363,36 @@ export default function App() {
                   <h2 className="text-slate-800 font-bold text-sm sm:text-base tracking-tight uppercase">WELCOME {userName}</h2>
                 </div>
                 <div className="flex items-center gap-2 w-full md:w-auto justify-end flex-wrap">
-                  <button
-                    onClick={handleRefresh}
-                    disabled={isRefreshing}
-                    className="px-2.5 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-700 rounded-lg border border-slate-200 flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
-                    title="Refresh all data"
-                  >
-                    <RefreshCw size={13} className={cn("text-slate-600", isRefreshing && "animate-spin text-blue-600")} />
-                    <span className="text-[10px] font-bold uppercase tracking-wider">{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {hasPermission('admin') && ('Notification' in window) && (
+                      notificationPermission === 'granted' ? (
+                        <div className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
+                          <CheckCircle size={13} /> Alerts Enabled
+                        </div>
+                      ) : notificationPermission === 'denied' ? (
+                        <div className="px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5" title="Notifications are blocked in browser settings">
+                          <Bell size={13} /> Alerts Blocked
+                        </div>
+                      ) : (
+                        <button
+                          onClick={requestNotificationPermission}
+                          className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                          title="Enable browser notifications for items falling below minimum quantity"
+                        >
+                          <Bell size={13} /> Enable Stock Alerts
+                        </button>
+                      )
+                    )}
+                    <button
+                      onClick={handleRefresh}
+                      disabled={isRefreshing}
+                      className="px-2.5 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-700 rounded-lg border border-slate-200 flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                      title="Refresh all data"
+                    >
+                      <RefreshCw size={13} className={cn("text-slate-600", isRefreshing && "animate-spin text-blue-600")} />
+                      <span className="text-[10px] font-bold uppercase tracking-wider">{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+                    </button>
+                  </div>
                   {hasPermission('admin') && (
                     <button 
                       onClick={() => {
@@ -4858,6 +6444,8 @@ export default function App() {
                   </button>
                 </motion.div>
               )}
+
+
 
               {/* Stats Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -4957,8 +6545,8 @@ export default function App() {
                     </div>
                   </div>
                   <div className="mt-8 space-y-3">
-                    {dashboardDistributionData.map((item) => (
-                      <div key={item.name} className="flex items-center justify-between">
+                    {dashboardDistributionData.map((item, idx) => (
+                      <div key={item.name ? `${item.name}-${idx}` : `dist_${idx}`} className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
                           <div className="w-2 h-2 rounded-full" style={{ backgroundColor: item.color }} />
                           <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{item.name}</span>
@@ -5009,7 +6597,7 @@ export default function App() {
                           const color = colors[idx % colors.length];
                           return (
                             <Line 
-                              key={item}
+                              key={item ? `${item}-${idx}` : `line_${idx}`}
                               type="monotone" 
                               dataKey={item} 
                               name={item.toUpperCase()}
@@ -5086,8 +6674,8 @@ export default function App() {
                   {velocity280Single.length === 0 ? (
                     <div className="text-center py-8 text-slate-400 text-[10px] font-bold uppercase tracking-widest">No 280 Single Data</div>
                   ) : (
-                    velocity280Single.map((item) => (
-                      <div key={item.name}>
+                    velocity280Single.map((item, idx) => (
+                      <div key={item.name ? `${item.name}-${idx}` : `v280s_${idx}`}>
                         <div className="flex justify-between mb-2">
                           <span className="text-[10px] font-bold text-slate-800 uppercase tracking-widest">{item.name}</span>
                           <span className="text-[10px] font-bold text-blue-600 uppercase tracking-widest">{item.value} Units</span>
@@ -5117,8 +6705,8 @@ export default function App() {
                   {velocity280Double.length === 0 ? (
                     <div className="text-center py-8 text-slate-400 text-[10px] font-bold uppercase tracking-widest">No 280 Double Data</div>
                   ) : (
-                    velocity280Double.map((item) => (
-                      <div key={item.name}>
+                    velocity280Double.map((item, idx) => (
+                      <div key={item.name ? `${item.name}-${idx}` : `v280d_${idx}`}>
                         <div className="flex justify-between mb-2">
                           <span className="text-[10px] font-bold text-slate-800 uppercase tracking-widest">{item.name}</span>
                           <span className="text-[10px] font-bold text-blue-600 uppercase tracking-widest">{item.value} Units</span>
@@ -5138,7 +6726,7 @@ export default function App() {
                 </div>
 
                 {/* 200 Double */}
-                <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-400">
+                <div className="bg-[#ffffff] p-6 rounded-3xl shadow-sm border border-slate-400">
                   <div className="flex items-center gap-2 mb-6">
                     <TrendingUp className="text-blue-500" size={16} />
                     <h3 className="text-[10px] font-bold text-slate-800 uppercase tracking-widest">Top 5 - 200 Double</h3>
@@ -5148,8 +6736,8 @@ export default function App() {
                   {velocity200Double.length === 0 ? (
                     <div className="text-center py-8 text-slate-400 text-[10px] font-bold uppercase tracking-widest">No 200 Double Data</div>
                   ) : (
-                    velocity200Double.map((item) => (
-                      <div key={item.name}>
+                    velocity200Double.map((item, idx) => (
+                      <div key={item.name ? `${item.name}-${idx}` : `v200d_${idx}`}>
                         <div className="flex justify-between mb-2">
                           <span className="text-[10px] font-bold text-slate-800 uppercase tracking-widest">{item.name}</span>
                           <span className="text-[10px] font-bold text-blue-600 uppercase tracking-widest">{item.value} Units</span>
@@ -5169,6 +6757,79 @@ export default function App() {
                 </div>
 
               </div>
+
+              {/* Master Admin Low Stock Reorder Queue (Bottom with 280 & 200 GSM sections, up to 10 low level stocks each) */}
+              {lowStockCount > 0 && (
+                <div className="bg-gradient-to-r from-rose-900 to-rose-950 p-6 rounded-[32px] text-white shadow-xl border border-rose-800 space-y-6 mt-8">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                      <div className="w-12 h-12 bg-rose-600/80 rounded-2xl flex items-center justify-center text-white shadow-inner">
+                        <AlertTriangle size={24} />
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-black uppercase tracking-tight">Low Stock Reorder Queue ({lowStockCount} items)</h3>
+                        <p className="text-xs text-rose-200 font-medium">Items below minimum stock threshold requiring Master Administrator reorder.</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <div className="bg-white/10 p-1 rounded-xl flex items-center gap-1 border border-white/15">
+                        <button
+                          onClick={() => setDashboardLowStockTab('280')}
+                          className={cn(
+                            "px-4 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
+                            dashboardLowStockTab === '280' ? "bg-white text-rose-900 shadow" : "text-rose-200 hover:text-white"
+                          )}
+                        >
+                          280 GSM ({inventory.flatMap(s => s.subSections.flatMap(ss => ss.items.filter(i => i.isLow && String(i.gsm || '').includes('280')))).length})
+                        </button>
+                        <button
+                          onClick={() => setDashboardLowStockTab('200')}
+                          className={cn(
+                            "px-4 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
+                            dashboardLowStockTab === '200' ? "bg-white text-rose-900 shadow" : "text-rose-200 hover:text-white"
+                          )}
+                        >
+                          200 GSM ({inventory.flatMap(s => s.subSections.flatMap(ss => ss.items.filter(i => i.isLow && String(i.gsm || '').includes('200')))).length})
+                        </button>
+                      </div>
+                      <button
+                        onClick={() => setActiveTab('Reorder Alerts')}
+                        className="px-4 py-2.5 bg-white text-rose-900 hover:bg-rose-50 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md cursor-pointer flex items-center gap-1.5"
+                      >
+                        <Bell size={14} /> Alerts
+                      </button>
+                      <button
+                        onClick={() => {
+                          setIsLowStockOnly(true);
+                          setActiveTab('Full Inventory');
+                        }}
+                        className="px-4 py-2.5 bg-rose-800 hover:bg-rose-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md cursor-pointer flex items-center gap-1.5"
+                      >
+                        <Package size={14} /> Inventory
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2">
+                    {inventory.flatMap(sec => 
+                      sec.subSections.flatMap(sub => 
+                        sub.items.filter(item => item.isLow && String(item.gsm || '').includes(dashboardLowStockTab))
+                      )
+                    ).slice(0, 10).map((item, idx) => (
+                      <div key={idx} className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-2xl p-3.5 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black uppercase text-white">{item.size}</span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-rose-500/40 text-rose-200">{item.gsm} GSM</span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-rose-100">
+                          <span>Stock: <strong className="text-white font-black">{item.stock}</strong></span>
+                          <span>Min: <strong className="text-white font-black">{item.minQuantity || 500}</strong></span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               </div>
             </motion.div>
           )}
@@ -5334,15 +6995,51 @@ export default function App() {
                       <RefreshCw size={12} className={cn("text-slate-600", isRefreshing && "animate-spin text-blue-600")} />
                       <span>{isRefreshing ? "SYNCING..." : "REFRESH"}</span>
                     </button>
-                    <button 
-                      onClick={() => setIsLowStockOnly(!isLowStockOnly)}
-                      className={cn(
-                        "flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer",
-                        isLowStockOnly ? "bg-rose-600 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      )}
+                    <div
+                      role="group"
+                      aria-label="Inventory stock level filter"
+                      className="inline-flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200"
                     >
-                      <AlertCircle size={12} /> {isLowStockOnly ? "LOW STOCK" : "ALL STOCK"}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsLowStockOnly(false)}
+                        aria-pressed={!isLowStockOnly}
+                        className={cn(
+                          "flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap",
+                          !isLowStockOnly
+                            ? "bg-white text-slate-900 shadow-xs"
+                            : "text-slate-500 hover:text-slate-800"
+                        )}
+                      >
+                        <span>All Items</span>
+                        <span className={cn(
+                          "px-1.5 py-0.2 rounded-md text-[9px] font-black",
+                          !isLowStockOnly ? "bg-slate-100 text-slate-700" : "bg-slate-200/70 text-slate-500"
+                        )}>
+                          {totalSkus}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsLowStockOnly(true)}
+                        aria-pressed={isLowStockOnly}
+                        className={cn(
+                          "flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap",
+                          isLowStockOnly
+                            ? "bg-rose-600 text-white shadow-xs"
+                            : "text-rose-600 hover:bg-rose-50"
+                        )}
+                      >
+                        <AlertCircle size={12} />
+                        <span>Low Stock</span>
+                        <span className={cn(
+                          "px-1.5 py-0.2 rounded-md text-[9px] font-black",
+                          isLowStockOnly ? "bg-rose-500 text-white" : "bg-rose-100 text-rose-700"
+                        )}>
+                          {lowStockCount}
+                        </span>
+                      </button>
+                    </div>
                     <button 
                       onClick={() => handleInitiateExport('xlsx')}
                       className="flex items-center justify-center gap-1 bg-slate-100 text-slate-600 px-2.5 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider hover:bg-slate-200 transition-colors cursor-pointer"
@@ -5370,86 +7067,168 @@ export default function App() {
                 </div>
               </div>
 
-              {/* New SKU Form (As per snap) */}
+              {/* New SKU Form */}
               <AnimatePresence>
                 {showNewSkuForm && (
                   <motion.div 
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: 'auto' }}
                     exit={{ opacity: 0, height: 0 }}
-                    className="hidden lg:block overflow-hidden"
+                    className="overflow-hidden"
                   >
-                    <div className="bg-white p-4 lg:p-6 rounded-3xl shadow-sm border border-dashed border-slate-400 mb-8">
-                      <div className="flex flex-col lg:flex-row lg:items-end gap-4 lg:gap-6">
-                        <div className="flex-1 space-y-2 w-full">
-                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">SIZE</label>
-                          <input 
-                            type="text" 
-                            value={newSkuSize}
-                            onChange={(e) => setNewSkuSize(e.target.value)}
-                            placeholder="Enter size..."
-                            className="w-full bg-slate-50 border border-slate-400 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                          />
+                    {(() => {
+                      const previewPlacement = resolveInventoryPlacement(newSkuSize || '0', newSkuGsm || '280', newSkuSection !== 'AUTO' ? newSkuSection : undefined);
+                      return (
+                        <div className="bg-white p-4 lg:p-6 rounded-3xl shadow-sm border border-dashed border-slate-400 mb-6 space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-end">
+                            <div className="space-y-1.5">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">SIZE</label>
+                              <input 
+                                type="text" 
+                                value={newSkuSize}
+                                onChange={(e) => setNewSkuSize(e.target.value)}
+                                placeholder="e.g. 58 or 54*73.5"
+                                className="w-full bg-slate-50 border border-slate-400 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 font-bold"
+                              />
+                            </div>
+                            <div className="space-y-1.5">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">GSM</label>
+                              <input 
+                                type="text" 
+                                value={newSkuGsm}
+                                onChange={(e) => setNewSkuGsm(e.target.value)}
+                                placeholder="280, 200, 140GYT..."
+                                className="w-full bg-slate-50 border border-slate-400 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 font-bold uppercase"
+                              />
+                            </div>
+                            <div className="space-y-1.5">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">SECTION GROUP</label>
+                              <select
+                                value={newSkuSection}
+                                onChange={(e) => setNewSkuSection(e.target.value)}
+                                className="w-full bg-slate-50 border border-slate-400 rounded-xl px-3 py-2.5 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                              >
+                                <option value="AUTO">AUTO ({previewPlacement.sectionTitle})</option>
+                                {inventory.map(sec => (
+                                  <option key={sec.title} value={sec.title}>{sec.title}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="space-y-1.5">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">INITIAL STOCK</label>
+                              <input 
+                                type="number" 
+                                step="any"
+                                value={newSkuStock}
+                                onChange={(e) => setNewSkuStock(e.target.value)}
+                                className="w-full bg-slate-50 border border-slate-400 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 font-bold tabular-nums"
+                              />
+                            </div>
+                            <button 
+                              onClick={handleAddSku}
+                              className="w-full bg-blue-600 text-white px-6 py-3 rounded-xl text-[10px] font-bold uppercase tracking-widest hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/20 cursor-pointer"
+                            >
+                              ADD ITEM
+                            </button>
+                          </div>
+                          {newSkuGsm && (
+                            <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider pt-1">
+                              <span>Auto Placement:</span>
+                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">{previewPlacement.sectionTitle}</span>
+                              <span>·</span>
+                              <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700">{previewPlacement.subSectionTitle}</span>
+                            </div>
+                          )}
                         </div>
-                        <div className="w-full lg:w-48 space-y-2">
-                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">GSM</label>
-                          <input 
-                            type="text" 
-                            value={newSkuGsm}
-                            onChange={(e) => setNewSkuGsm(e.target.value)}
-                            placeholder="Enter GSM..."
-                            className="w-full bg-slate-50 border border-slate-400 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 font-bold"
-                          />
-                        </div>
-                        <div className="w-full lg:w-48 space-y-2">
-                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">INITIAL STOCK</label>
-                          <input 
-                            type="number" 
-                            value={newSkuStock}
-                            onChange={(e) => setNewSkuStock(e.target.value)}
-                            className="w-full bg-slate-50 border border-slate-400 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 font-bold"
-                          />
-                        </div>
-                        <button 
-                          onClick={handleAddSku}
-                          className="w-full lg:w-auto bg-blue-600 text-white px-8 py-3 rounded-xl text-[10px] font-bold uppercase tracking-widest hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/20"
-                        >
-                          ADD ITEM
-                        </button>
-                      </div>
-                    </div>
+                      );
+                    })()}
                   </motion.div>
                 )}
               </AnimatePresence>
 
+              {/* Active Low Stock Filter Banner */}
+              {isLowStockOnly && (
+                <div className="mb-3 px-4 py-2.5 bg-rose-50 border border-rose-200 rounded-2xl flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-rose-700">
+                    <AlertCircle size={15} className="shrink-0" />
+                    <span>
+                      Showing Low Stock Items Only ({lowStockCount} of {totalSkus} SKUs below minimum level)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsLowStockOnly(false)}
+                    className="px-3 py-1 bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                  >
+                    Show All Items
+                  </button>
+                </div>
+              )}
+
               {/* Inventory Grid Table */}
               <div className="overflow-auto custom-scrollbar flex-1">
-                {inventory.map((section, idx) => {
+                {(() => {
                   const searchQueryLower = (searchQuery || '').toLowerCase();
-                  const filteredSubSections = section.subSections.map(sub => ({
-                    ...sub,
-                    items: sub.items.filter(item => 
-                      ((item.size || '').toLowerCase().includes(searchQueryLower) ||
-                      (item.gsm?.toString() || '').toLowerCase().includes(searchQueryLower)) &&
-                      (!isLowStockOnly || item.isLow)
-                    )
-                  })).filter(sub => sub.items.length > 0);
+                  const renderedSections = inventory.map((section, idx) => {
+                    const filteredSubSections = section.subSections.map(sub => ({
+                      ...sub,
+                      items: sub.items.filter(item =>
+                        ((item.size || '').toLowerCase().includes(searchQueryLower) ||
+                        (item.gsm?.toString() || '').toLowerCase().includes(searchQueryLower)) &&
+                        (!isLowStockOnly || item.isLow)
+                      )
+                    })).filter(sub => sub.items.length > 0);
 
-                  if (filteredSubSections.length === 0) return null;
+                    if (filteredSubSections.length === 0) return null;
 
-                  return (
-                    <React.Fragment key={section.title}>
-                      <InventoryTableSection 
-                        section={{ ...section, subSections: filteredSubSections }} 
-                        onIncrement={handleIncrement}
-                        onDecrement={handleDecrement}
-                        onEdit={handleEdit}
-                        onDelete={handleDelete}
-                        canEdit={canEdit}
-                      />
-                    </React.Fragment>
-                  );
-                })}
+                    return (
+                      <React.Fragment key={`${section.title}-${idx}`}>
+                        <InventoryTableSection 
+                          section={{ ...section, subSections: filteredSubSections }} 
+                          trendMap={stockTrendBySku}
+                          prevMonthLabel={prevMonthLabel}
+                          onIncrement={handleIncrement}
+                          onDecrement={handleDecrement}
+                          onEdit={handleEdit}
+                          onDelete={handleDelete}
+                          canEdit={canEdit}
+                        />
+                      </React.Fragment>
+                    );
+                  }).filter(Boolean);
+
+                  if (renderedSections.length === 0) {
+                    return (
+                      <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-3">
+                        <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+                          {isLowStockOnly ? <CheckCircle size={22} className="text-emerald-500" /> : <Package size={22} />}
+                        </div>
+                        <p className="text-sm font-bold text-slate-700 uppercase tracking-wider">
+                          {isLowStockOnly ? 'No Low Stock Items Found' : 'No Matching Inventory Items'}
+                        </p>
+                        <p className="text-xs text-slate-400">
+                          {isLowStockOnly
+                            ? 'All inventory items matching your filter are currently above minimum stock.'
+                            : 'Try adjusting your SKU search query.'}
+                        </p>
+                        {(isLowStockOnly || searchQuery) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsLowStockOnly(false);
+                              setSearchQuery('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                          >
+                            Show All Items
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  return renderedSections;
+                })()}
               </div>
 
               {/* Edit Modal */}
@@ -5481,30 +7260,41 @@ export default function App() {
                         <div className="space-y-1.5">
                           <label className="text-sm font-semibold text-slate-700">GSM / Section</label>
                           <select 
-                            value={editingItem.item.gsm || ''}
+                            value={normalizeInventoryGsm(editingItem.item.gsm || '')}
                             onChange={(e) => setEditingItem({ ...editingItem, item: { ...editingItem.item, gsm: e.target.value } })}
                             className="w-full bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
                           >
-                            <option value="280">280</option>
-                            <option value="250">250</option>
-                            <option value="230">230</option>
-                            <option value="200">200</option>
-                            <option value="150">150</option>
-                            <option value="130">130</option>
-                            <option value="100">100</option>
-                            <option value="140GYT">140GYT</option>
+                            {Array.from(new Set([
+                              '280', '250', '230', '200', '150', '140GYT', '130', '100',
+                              ...inventory.flatMap(sec => sec.subSections.flatMap((sub: any) => sub.items.map((it: any) => normalizeInventoryGsm(it.gsm))))
+                            ].filter(Boolean))).map(gsmOpt => (
+                              <option key={gsmOpt} value={gsmOpt}>{gsmOpt}</option>
+                            ))}
                           </select>
                         </div>
-                        <div className="space-y-1.5">
-                          <label className="text-sm font-bold text-rose-600">Minimum Quantity (Low Stock Alert)</label>
-                          <input 
-                            type="number" 
-                            value={editingItem.item.minQuantity}
-                            onChange={(e) => setEditingItem({ ...editingItem, item: { ...editingItem.item, minQuantity: parseInt(e.target.value) || 0 } })}
-                            className="w-full bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-bold"
-                          />
-                          <p className="text-[10px] text-slate-400">Stock below this level will be highlighted red and listed in Reorder Page.</p>
+                        <div className="grid grid-cols-2 gap-4">
+                          <div className="space-y-1.5">
+                            <label className="text-sm font-bold text-blue-700">Current Stock</label>
+                            <input 
+                              type="number" 
+                              step="any"
+                              value={editingItem.item.stock ?? ''}
+                              onChange={(e) => setEditingItem({ ...editingItem, item: { ...editingItem.item, stock: e.target.value } })}
+                              className="w-full bg-blue-50 border border-blue-200 rounded-xl px-4 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all font-bold"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-sm font-bold text-rose-600">Minimum Qty (Alert)</label>
+                            <input 
+                              type="number" 
+                              step="any"
+                              value={editingItem.item.minQuantity ?? ''}
+                              onChange={(e) => setEditingItem({ ...editingItem, item: { ...editingItem.item, minQuantity: e.target.value } })}
+                              className="w-full bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-bold"
+                            />
+                          </div>
                         </div>
+                        <p className="text-[10px] text-slate-400 -mt-3">Stock below Minimum Qty will be highlighted red and listed in Reorder Page. Decimals (e.g. 7.5) are supported.</p>
                         <div className="space-y-1.5">
                           <label className="text-sm font-semibold text-slate-700">Remarks</label>
                           <textarea 
@@ -5587,18 +7377,31 @@ export default function App() {
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 lg:gap-6">
-                          <div className="space-y-2">
+                          <div className="space-y-2 relative">
                             <label className="text-sm font-semibold text-slate-600">Company (CAPS)</label>
                             <input 
                               type="text" 
                               placeholder="SREEPATHI"
                               value={stockInItem.formData.company || ''}
-                              onChange={(e) => setStockInItem({
-                                ...stockInItem,
-                                formData: { ...stockInItem.formData, company: e.target.value.toUpperCase() }
-                              })}
+                              onFocus={() => setShowStockInCompanySuggestions(true)}
+                              onBlur={() => setTimeout(() => setShowStockInCompanySuggestions(false), 150)}
+                              onChange={(e) => {
+                                setStockInItem({
+                                  ...stockInItem,
+                                  formData: { ...stockInItem.formData, company: e.target.value.toUpperCase() }
+                                });
+                                setShowStockInCompanySuggestions(true);
+                              }}
                               className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
                             />
+                            {showStockInCompanySuggestions && renderBrandDropdown(
+                              stockInItem.formData.company || '',
+                              (brand) => setStockInItem({
+                                ...stockInItem,
+                                formData: { ...stockInItem.formData, company: brand }
+                              }),
+                              () => setShowStockInCompanySuggestions(false)
+                            )}
                           </div>
                           <div className="space-y-2">
                             <label className="text-sm font-semibold text-slate-600">Quantity (In)</label>
@@ -5919,6 +7722,7 @@ export default function App() {
                       <div className="relative">
                         <input 
                           type="number" 
+                          step="any"
                           placeholder="Qty..."
                           value={quickTrackerQty}
                           onChange={(e) => setQuickTrackerQty(e.target.value)}
@@ -5930,7 +7734,11 @@ export default function App() {
                         <button 
                           onClick={async () => {
                             if (!currentSelectedEntry || !quickTrackerQty) return;
-                            const qty = parseInt(quickTrackerQty) || 0;
+                            const qty = parseQty(quickTrackerQty);
+                            if (qty <= 0) {
+                              toast.error('Please enter a valid quantity greater than zero.');
+                              return;
+                            }
                             const delta = quickTrackerMode === 'IN' ? qty : -qty;
                             const success = await updateStock(currentSelectedEntry.sectionTitle, currentSelectedEntry.subTitle, currentSelectedEntry.item.size, currentSelectedEntry.item.gsm, delta);
                             if (!success) return;
@@ -6037,8 +7845,8 @@ export default function App() {
                         </div>
                       ) : (
                         <div className="space-y-4">
-                          {filteredQuickTrackerHistory.map(entry => (
-                            <div key={entry.id} className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-slate-100">
+                          {filteredQuickTrackerHistory.map((entry, idx) => (
+                            <div key={entry.id ? `${entry.id}-${idx}` : `qt_hist_${idx}`} className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-slate-100">
                               <div className="flex items-center gap-4">
                                 <div className={cn(
                                   "w-10 h-10 rounded-xl flex items-center justify-center",
@@ -6233,14 +8041,23 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredLogs.length === 0 ? (
+                      {stockInPageLoading && visibleInLogs.length === 0 ? (
+                        <tr>
+                          <td colSpan={10} className="px-6 py-20 text-slate-400 font-bold uppercase tracking-widest text-xs">
+                            <span className="inline-flex items-center gap-2">
+                              <Loader2 size={16} className="animate-spin text-emerald-500" />
+                              Loading page {stockInCurrentPage + 1}...
+                            </span>
+                          </td>
+                        </tr>
+                      ) : visibleInLogs.length === 0 ? (
                         <tr>
                           <td colSpan={10} className="px-6 py-20 text-slate-400 font-bold uppercase tracking-widest text-xs">No logs found</td>
                         </tr>
                       ) : (
-                        filteredLogs.map((log) => (
-                          <tr key={log.id} className="hover:bg-slate-50 transition-colors" style={{ height: '10mm' }}>
-                            <td className="px-2 py-1 text-[12px] font-bold text-slate-500 border-r border-slate-100 whitespace-nowrap w-[90px]">{formatDate(log.date)}</td>
+                        visibleInLogs.map((log, idx) => (
+                          <tr key={log.id ? `${log.id}-${idx}` : `in_log_${idx}`} className="hover:bg-slate-50 transition-colors" style={{ height: '10mm' }}>
+                            <td className="px-2 py-1 text-[12px] font-bold text-slate-500 border-r border-slate-100 whitespace-nowrap w-[90px]">{log._fmtDate || formatDate(log.date)}</td>
                             <td className="px-2 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[70px] uppercase">{log.month}</td>
                             <td className="px-2 py-1 text-[12px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[70px]">{log.size}</td>
                             <td className="px-2 py-1 text-[12px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[50px]">{log.gsm}</td>
@@ -6259,22 +8076,7 @@ export default function App() {
                                     <Edit2 size={12} />
                                   </button>
                                   <button 
-                                    onClick={() => {
-                                      setConfirmModal({
-                                        isOpen: true,
-                                        title: 'Delete Log',
-                                        message: 'Are you sure you want to delete this log? This action cannot be undone.',
-                                        onConfirm: async () => {
-                                          try {
-                                            await deleteDoc(doc(db, 'stockInLogs', log.id));
-                                            logAction(`Deleted stock in log: ${log.size}x${log.gsm}`);
-                                            toast.success('Log deleted successfully');
-                                          } catch (error) {
-                                            handleFirestoreError(error, OperationType.DELETE, `stockInLogs/${log.id}`);
-                                          }
-                                        }
-                                      });
-                                    }}
+                                    onClick={() => handleDeleteStockInLog(log)}
                                     className="p-1 text-rose-500 hover:bg-rose-50 rounded transition-colors"
                                   >
                                     <Trash2 size={12} />
@@ -6295,13 +8097,17 @@ export default function App() {
 
                 {/* Mobile Card View */}
                 <div className="lg:hidden divide-y divide-slate-100">
-                  {filteredLogs.length === 0 ? (
+                  {stockInPageLoading && visibleInLogs.length === 0 ? (
+                    <div className="px-6 py-12 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">
+                      Loading page {stockInCurrentPage + 1}...
+                    </div>
+                  ) : visibleInLogs.length === 0 ? (
                     <div className="px-6 py-12 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">No logs found</div>
                   ) : (
-                    filteredLogs.map((log) => (
-                      <div key={log.id} className="p-6 space-y-4">
+                    visibleInLogs.map((log, idx) => (
+                      <div key={log.id ? `${log.id}-${idx}` : `in_mob_${idx}`} className="p-6 space-y-4">
                         <div className="flex items-center justify-between">
-                          <div className="text-xs font-bold text-slate-500">{formatDate(log.date)}</div>
+                          <div className="text-xs font-bold text-slate-500">{log._fmtDate || formatDate(log.date)}</div>
                           <div className="text-sm font-black text-emerald-600">+{log.quantity}</div>
                         </div>
                         
@@ -6328,21 +8134,7 @@ export default function App() {
                                   <Edit2 size={14} />
                                 </button>
                                 <button 
-                                  onClick={() => {
-                                    setConfirmModal({
-                                      isOpen: true,
-                                      title: 'Delete Log',
-                                      message: 'Are you sure you want to delete this log? This action cannot be undone.',
-                                      onConfirm: async () => {
-                                        try {
-                                          await deleteDoc(doc(db, 'stockInLogs', log.id));
-                                          toast.success('Log deleted successfully');
-                                        } catch (error) {
-                                          handleFirestoreError(error, OperationType.DELETE, `stockInLogs/${log.id}`);
-                                        }
-                                      }
-                                    });
-                                  }}
+                                  onClick={() => handleDeleteStockInLog(log)}
                                   className="p-2 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors border border-rose-100"
                                 >
                                   <Trash2 size={14} />
@@ -6362,6 +8154,92 @@ export default function App() {
                       </div>
                     ))
                   )}
+                </div>
+
+                {/* Server-Side Pagination Controls */}
+                <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-xs font-bold text-slate-600">
+                      {(() => {
+                        const startIdx = visibleInLogs.length === 0 ? 0 : stockInCurrentPage * stockInPageSize + 1;
+                        const endIdx = stockInCurrentPage * stockInPageSize + visibleInLogs.length;
+                        if (hasActiveStockInFilter) {
+                          return `Showing ${startIdx}–${endIdx} of ${filteredLogs.length} matching records`;
+                        }
+                        if (stockInTotalCount !== null) {
+                          return `Showing ${startIdx}–${endIdx} of ${stockInTotalCount} records`;
+                        }
+                        return `Showing ${startIdx}–${endIdx} records`;
+                      })()}
+                    </span>
+
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Per Page</label>
+                      <select
+                        value={stockInPageSize}
+                        onChange={(e) => handleStockInPageSizeChange(Number(e.target.value))}
+                        className="bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                      >
+                        <option value={25}>25</option>
+                        <option value={50}>50</option>
+                        <option value={100}>100</option>
+                      </select>
+                    </div>
+
+                    {hasActiveStockInFilter && stockInTotalCount !== null && stockInTotalCount > stockInSearchLimit && (
+                      <button
+                        type="button"
+                        onClick={() => setStockInSearchLimit(prev => prev + 500)}
+                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-xl text-[10px] font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                      >
+                        Search Older ({stockInSearchLimit}/{stockInTotalCount})
+                      </button>
+                    )}
+
+                    {stockInPageLoading && (
+                      <Loader2 size={14} className="animate-spin text-emerald-500" />
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleStockInFirstPage}
+                      disabled={stockInCurrentPage === 0 || (!hasActiveStockInFilter && stockInPageLoading)}
+                      className="px-3 py-2 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none text-slate-700 rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                    >
+                      First
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStockInPrevPage}
+                      disabled={stockInCurrentPage === 0 || (!hasActiveStockInFilter && stockInPageLoading)}
+                      className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none text-slate-700 rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                    >
+                      Previous
+                    </button>
+                    <span className="px-3 py-2 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-xl text-xs font-bold">
+                      {(() => {
+                        const total = hasActiveStockInFilter ? filteredLogs.length : stockInTotalCount;
+                        const totalPages = total !== null ? Math.max(1, Math.ceil(total / stockInPageSize)) : null;
+                        return totalPages !== null
+                          ? `Page ${stockInCurrentPage + 1} of ${totalPages}`
+                          : `Page ${stockInCurrentPage + 1}`;
+                      })()}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleStockInNextPage}
+                      disabled={
+                        hasActiveStockInFilter
+                          ? (stockInCurrentPage + 1) * stockInPageSize >= filteredLogs.length
+                          : (!stockInHasNextPage || stockInPageLoading)
+                      }
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:pointer-events-none text-white rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                    >
+                      Next
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -6410,8 +8288,8 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const cur = parseInt(editingLog.quantity) || 0;
-                                  setEditingLog({ ...editingLog, quantity: Math.max(0, cur - 1) });
+                                  const cur = parseQty(editingLog.quantity);
+                                  setEditingLog({ ...editingLog, quantity: roundQty(Math.max(0, cur - 1)) });
                                 }}
                                 className="w-10 h-10 bg-slate-100 hover:bg-emerald-50 text-emerald-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
                               >
@@ -6419,15 +8297,16 @@ export default function App() {
                               </button>
                               <input 
                                 type="number" 
+                                step="any"
                                 value={editingLog.quantity}
-                                onChange={(e) => setEditingLog({ ...editingLog, quantity: parseInt(e.target.value) || 0 })}
+                                onChange={(e) => setEditingLog({ ...editingLog, quantity: e.target.value })}
                                 className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-center text-sm font-bold text-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
                               />
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const cur = parseInt(editingLog.quantity) || 0;
-                                  setEditingLog({ ...editingLog, quantity: cur + 1 });
+                                  const cur = parseQty(editingLog.quantity);
+                                  setEditingLog({ ...editingLog, quantity: roundQty(cur + 1) });
                                 }}
                                 className="w-10 h-10 bg-slate-100 hover:bg-emerald-50 text-emerald-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
                               >
@@ -6483,8 +8362,66 @@ export default function App() {
                           <button 
                             onClick={async () => {
                               try {
-                                await updateDoc(doc(db, 'stockInLogs', editingLog.id), editingLog);
-                                logAction(`Updated stock in log: ${editingLog.size}x${editingLog.gsm}`);
+                                const originalLog =
+                                  stockInPageLogs.find(l => l.id === editingLog.id) ||
+                                  stockInLogs.find(l => l.id === editingLog.id) ||
+                                  (stockInSearchPool || []).find(l => l.id === editingLog.id);
+
+                                const { _fmtDate, ...rawEditingLog } = editingLog;
+                                const newQty = parseQty(rawEditingLog.quantity);
+                                const cleanedLog = {
+                                  ...rawEditingLog,
+                                  quantity: newQty,
+                                  company: String(rawEditingLog.company || '').trim().toUpperCase()
+                                };
+
+                                if (originalLog) {
+                                  const origQty = parseQty(originalLog.quantity);
+                                  const sameSku = normalizeSkuKey(originalLog.size, originalLog.gsm) === normalizeSkuKey(cleanedLog.size, cleanedLog.gsm);
+                                  if (sameSku) {
+                                    const delta = roundQty(newQty - origQty);
+                                    if (delta !== 0) {
+                                      await applyStockAdjustment({
+                                        size: cleanedLog.size,
+                                        gsm: cleanedLog.gsm,
+                                        delta,
+                                        force: true,
+                                        source: 'STOCK_IN_EDIT',
+                                        remarks: cleanedLog.remarks || 'Stock In Log Edited',
+                                        unit: cleanedLog.unit
+                                      });
+                                    }
+                                  } else {
+                                    if (origQty > 0) {
+                                      await applyStockAdjustment({
+                                        size: originalLog.size,
+                                        gsm: originalLog.gsm,
+                                        delta: -origQty,
+                                        force: true,
+                                        source: 'STOCK_IN_EDIT',
+                                        remarks: cleanedLog.remarks || 'Stock In Log SKU Changed',
+                                        unit: originalLog.unit
+                                      });
+                                    }
+                                    if (newQty > 0) {
+                                      await applyStockAdjustment({
+                                        size: cleanedLog.size,
+                                        gsm: cleanedLog.gsm,
+                                        delta: newQty,
+                                        force: true,
+                                        source: 'STOCK_IN_EDIT',
+                                        remarks: cleanedLog.remarks || 'Stock In Log SKU Changed',
+                                        unit: cleanedLog.unit
+                                      });
+                                    }
+                                  }
+                                }
+
+                                await updateDoc(doc(db, 'stockInLogs', editingLog.id), cleanedLog);
+                                persistBrandAndPreset(cleanedLog.company);
+                                setStockInCountRefreshKey(k => k + 1);
+                                logAction(`Updated stock in log: ${editingLog.size}x${editingLog.gsm} (Qty: ${newQty})`);
+                                toast.success('Stock In log & inventory updated');
                                 setEditingLog(null);
                               } catch (error) {
                                 handleFirestoreError(error, OperationType.UPDATE, `stockInLogs/${editingLog.id}`);
@@ -6505,13 +8442,7 @@ export default function App() {
           )}
 
           {activeTab === 'Stock Out Logs' && (
-            <motion.div
-              key="stock-out-logs"
-              initial={{ opacity: 0, x: 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -20 }}
-              className="space-y-8"
-            >
+            <div className="space-y-8">
               {/* Header */}
               <div className="flex flex-col md:flex-row items-start md:items-center gap-4 md:gap-6 mb-8">
                 <div className="flex items-center gap-4 w-full md:w-auto">
@@ -6538,6 +8469,18 @@ export default function App() {
                     />
                   </div>
                   <div className="flex items-center gap-2">
+                    {canEdit && (
+                      <button
+                        type="button"
+                        disabled={isSyncingCompanies}
+                        onClick={handleSyncStockOutCompanies}
+                        className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-slate-800 text-white px-4 py-2.5 rounded-2xl text-[10px] font-bold uppercase tracking-widest hover:bg-slate-900 disabled:opacity-50 transition-all shadow-lg shadow-slate-500/20 cursor-pointer"
+                        title="Sync missing Company names from Pending Works & presets"
+                      >
+                        <RefreshCw size={15} className={isSyncingCompanies ? 'animate-spin' : ''} />
+                        {isSyncingCompanies ? 'SYNCING...' : 'SYNC COMPANY'}
+                      </button>
+                    )}
                     <button 
                       onClick={() => handleInitiateExport('pdf', 'stockOut')}
                       className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-rose-600 text-white px-4 py-2.5 rounded-2xl text-[10px] font-bold uppercase tracking-widest hover:bg-rose-700 transition-all shadow-lg shadow-rose-500/20"
@@ -6565,6 +8508,7 @@ export default function App() {
                         <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10 whitespace-nowrap w-[70px]">GSM</th>
                         <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10 whitespace-nowrap w-[60px]">OUT</th>
                         <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10 whitespace-nowrap w-[80px]">UNIT</th>
+                        <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10 w-[90px]">COMPANY</th>
                         <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10 w-[90px]">ITEM CODE</th>
                         <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10">WORK NAME</th>
                         <th className="px-1 py-2 text-[10px] font-bold uppercase tracking-widest border-r border-white/10 whitespace-nowrap w-[80px]">CUT SIZE</th>
@@ -6620,6 +8564,15 @@ export default function App() {
                             className="w-full text-[11px] px-1 py-1 rounded border border-slate-300 focus:outline-none focus:ring-1 focus:ring-rose-500 font-normal text-slate-600"
                             value={stockOutFilters.unit}
                             onChange={(e) => setStockOutFilters({...stockOutFilters, unit: e.target.value})}
+                          />
+                        </th>
+                        <th className="px-2 py-1 border-r border-slate-200 w-[90px]">
+                          <input 
+                            type="text" 
+                            placeholder="Filter..." 
+                            className="w-full text-[11px] px-1 py-1 rounded border border-slate-300 focus:outline-none focus:ring-1 focus:ring-rose-500 font-normal text-slate-600"
+                            value={stockOutFilters.company}
+                            onChange={(e) => setStockOutFilters({...stockOutFilters, company: e.target.value})}
                           />
                         </th>
                         <th className="px-2 py-1 border-r border-slate-200 w-[90px]">
@@ -6706,7 +8659,7 @@ export default function App() {
                         <th className="px-2 py-1">
                           <button 
                             onClick={() => setStockOutFilters({
-                              date: '', size: '', gsm: '', out: '', unit: '', itemCode: '', workName: '', cutSize: '', sheets: '', status: '', deliveryDate: '', vehicle: '', location: '', remarks: ''
+                              date: '', size: '', gsm: '', out: '', unit: '', company: '', itemCode: '', workName: '', cutSize: '', sheets: '', status: '', deliveryDate: '', vehicle: '', location: '', remarks: ''
                             })}
                             className="text-[8px] font-black text-rose-500 hover:text-rose-700 uppercase tracking-widest"
                           >
@@ -6716,69 +8669,28 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredOutLogs.length === 0 ? (
+                      {stockOutPageLoading && visibleOutLogs.length === 0 ? (
                         <tr>
-                          <td colSpan={14} className="px-6 py-20 text-slate-400 font-bold uppercase tracking-widest text-xs">No logs found</td>
+                          <td colSpan={16} className="px-6 py-20 text-slate-400 font-bold uppercase tracking-widest text-xs">
+                            <span className="inline-flex items-center gap-2">
+                              <Loader2 size={16} className="animate-spin text-rose-500" />
+                              Loading page {stockOutCurrentPage + 1}...
+                            </span>
+                          </td>
+                        </tr>
+                      ) : visibleOutLogs.length === 0 ? (
+                        <tr>
+                          <td colSpan={16} className="px-6 py-20 text-slate-400 font-bold uppercase tracking-widest text-xs">No logs found</td>
                         </tr>
                       ) : (
-                        filteredOutLogs.map((log) => (
-                          <tr key={log.id} className="hover:bg-slate-50 transition-colors" style={{ height: '10mm' }}>
-                            <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[90px]">{formatDate(log.date)}</td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[80px]">{log.size}</td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[70px]">{log.gsm}</td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-rose-600 border-r border-slate-100 whitespace-nowrap w-[60px]">{log.out}</td>
-                            <td className="px-1 py-1 text-[10px] font-bold text-slate-500 border-r border-slate-100 whitespace-nowrap w-[80px]">{log.unit}</td>
-                            <td className="px-1 py-1 text-[10px] font-black text-blue-600 uppercase border-r border-slate-100 w-[90px]">{log.itemCode}</td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 text-left">{log.workName}</td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-blue-600 border-r border-slate-100 whitespace-nowrap w-[80px]">{log.cutSize}</td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-blue-600 border-r border-slate-100 whitespace-nowrap w-[60px]">{log.sheets}</td>
-                            <td className="px-1 py-1 border-r border-slate-100 whitespace-nowrap w-[90px]">
-                              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-600">
-                                {log.status}
-                              </span>
-                            </td>
-                            <td className="px-1 py-1 text-[11px] font-bold text-emerald-600 border-r border-slate-100 whitespace-nowrap w-[100px]">{formatDate(log.deliveryDate || log.date)}</td>
-                            <td className="px-1 py-1 text-[10px] font-bold text-slate-900 border-r border-slate-100 w-[90px]">{log.vehicle}</td>
-                            <td className="px-1 py-1 text-[10px] font-bold text-slate-900 border-r border-slate-100 w-[80px]">{log.location}</td>
-                            <td className="px-1 py-1 text-[10px] text-slate-500 border-r border-slate-100 w-[120px]">{log.remarks === 'Stock Adjusted' ? '' : log.remarks}</td>
-                            <td className="px-1 py-1 whitespace-nowrap">
-                              {canEdit ? (
-                                <div className="flex items-center justify-center gap-2">
-                                  <button 
-                                    onClick={() => setEditingStockOutLog({ ...log })}
-                                    className="p-1.5 text-slate-400 hover:bg-slate-100 rounded-lg transition-colors border border-slate-200"
-                                    title="Edit"
-                                  >
-                                    <Edit2 size={14} />
-                                  </button>
-                                  <button 
-                                    onClick={async () => {
-                                      setConfirmModal({
-                                        isOpen: true,
-                                        title: 'Delete Log',
-                                        message: 'Are you sure you want to delete this stock out log? This will NOT restore the stock automatically.',
-                                        onConfirm: async () => {
-                                          try {
-                                            await deleteDoc(doc(db, 'stockOutLogs', log.id));
-                                            logAction(`Deleted stock out log for ${log.workName}`);
-                                            toast.success('Log deleted successfully');
-                                          } catch (error) {
-                                            handleFirestoreError(error, OperationType.DELETE, `stockOutLogs/${log.id}`);
-                                          }
-                                        }
-                                      });
-                                    }}
-                                    className="p-1.5 text-rose-400 hover:bg-rose-50 rounded-lg transition-colors border border-rose-200"
-                                    title="Delete"
-                                  >
-                                    <Trash2 size={14} />
-                                  </button>
-                                </div>
-                              ) : (
-                                <span className="text-[8px] font-black text-slate-300 uppercase tracking-widest">READ ONLY</span>
-                              )}
-                            </td>
-                          </tr>
+                        visibleOutLogs.map((log, idx) => (
+                          <StockOutLogRow
+                            key={log.id ? `${log.id}-${idx}` : `out_log_${idx}`}
+                            log={log}
+                            canEdit={canEdit}
+                            onEdit={handleEditStockOutLog}
+                            onDelete={handleDeleteStockOutLog}
+                          />
                         ))
                       )}
                     </tbody>
@@ -6787,57 +8699,106 @@ export default function App() {
 
                 {/* Mobile Card View */}
                 <div className="lg:hidden divide-y divide-slate-100">
-                  {filteredOutLogs.length === 0 ? (
+                  {stockOutPageLoading && visibleOutLogs.length === 0 ? (
+                    <div className="px-6 py-12 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">
+                      Loading page {stockOutCurrentPage + 1}...
+                    </div>
+                  ) : visibleOutLogs.length === 0 ? (
                     <div className="px-6 py-12 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">No logs found</div>
                   ) : (
-                    filteredOutLogs.map((log) => (
-                      <div key={log.id} className="p-6 space-y-4">
-                        <div className="flex items-center justify-between">
-                          <div className="text-xs font-bold text-slate-500">{formatDate(log.date)}</div>
-                          <div className="text-sm font-black text-rose-600">-{log.out} <span className="text-[8px] uppercase">{log.unit}</span></div>
-                        </div>
-                        
-                        <div>
-                          <div className="text-sm font-bold text-slate-900">{log.workName}</div>
-                          <div className="text-[10px] font-black text-blue-600 uppercase">{log.itemCode}</div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-4">
-                          <div className="space-y-1">
-                            <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Size / GSM</div>
-                            <div className="text-xs font-bold text-slate-800">{log.size} / {log.gsm}</div>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Delivery Date</div>
-                            <div className="text-xs font-bold text-emerald-600">{formatDate(log.deliveryDate || log.date)}</div>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Vehicle</div>
-                            <div className="text-xs font-bold text-slate-800 uppercase">{log.vehicle}</div>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Location</div>
-                            <div className="text-xs font-bold text-slate-800 uppercase">{log.location}</div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center justify-between pt-2">
-                          <span className="text-[10px] font-bold uppercase px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-600">
-                            {log.status}
-                          </span>
-                          <div className="text-[10px] font-medium text-slate-500">
-                            CS: {log.cutSize} | SH: {log.sheets}
-                          </div>
-                        </div>
-
-                        {log.remarks && log.remarks !== 'Stock Adjusted' && (
-                          <div className="p-3 bg-slate-50 rounded-xl text-[10px] text-slate-500 italic">
-                            {log.remarks}
-                          </div>
-                        )}
-                      </div>
+                    visibleOutLogs.map((log, idx) => (
+                      <StockOutMobileCard
+                        key={log.id ? `${log.id}-${idx}` : `out_mob_${idx}`}
+                        log={log}
+                      />
                     ))
                   )}
+                </div>
+
+                {/* Server-Side Pagination Controls */}
+                <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-xs font-bold text-slate-600">
+                      {(() => {
+                        const startIdx = visibleOutLogs.length === 0 ? 0 : stockOutCurrentPage * stockOutPageSize + 1;
+                        const endIdx = stockOutCurrentPage * stockOutPageSize + visibleOutLogs.length;
+                        if (hasActiveStockOutFilter) {
+                          return `Showing ${startIdx}–${endIdx} of ${filteredOutLogs.length} matching records`;
+                        }
+                        if (stockOutTotalCount !== null) {
+                          return `Showing ${startIdx}–${endIdx} of ${stockOutTotalCount} records`;
+                        }
+                        return `Showing ${startIdx}–${endIdx} records`;
+                      })()}
+                    </span>
+
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Per Page</label>
+                      <select
+                        value={stockOutPageSize}
+                        onChange={(e) => handleStockOutPageSizeChange(Number(e.target.value))}
+                        className="bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 cursor-pointer"
+                      >
+                        <option value={25}>25</option>
+                        <option value={50}>50</option>
+                        <option value={100}>100</option>
+                      </select>
+                    </div>
+
+                    {hasActiveStockOutFilter && stockOutTotalCount !== null && stockOutTotalCount > stockOutSearchLimit && (
+                      <button
+                        type="button"
+                        onClick={() => setStockOutSearchLimit(prev => prev + 500)}
+                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-xl text-[10px] font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                      >
+                        Search Older ({stockOutSearchLimit}/{stockOutTotalCount})
+                      </button>
+                    )}
+
+                    {stockOutPageLoading && (
+                      <Loader2 size={14} className="animate-spin text-rose-500" />
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleStockOutFirstPage}
+                      disabled={stockOutCurrentPage === 0 || (!hasActiveStockOutFilter && stockOutPageLoading)}
+                      className="px-3 py-2 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none text-slate-700 rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                    >
+                      First
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStockOutPrevPage}
+                      disabled={stockOutCurrentPage === 0 || (!hasActiveStockOutFilter && stockOutPageLoading)}
+                      className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none text-slate-700 rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                    >
+                      Previous
+                    </button>
+                    <span className="px-3 py-2 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold">
+                      {(() => {
+                        const total = hasActiveStockOutFilter ? filteredOutLogs.length : stockOutTotalCount;
+                        const totalPages = total !== null ? Math.max(1, Math.ceil(total / stockOutPageSize)) : null;
+                        return totalPages !== null
+                          ? `Page ${stockOutCurrentPage + 1} of ${totalPages}`
+                          : `Page ${stockOutCurrentPage + 1}`;
+                      })()}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleStockOutNextPage}
+                      disabled={
+                        hasActiveStockOutFilter
+                          ? (stockOutCurrentPage + 1) * stockOutPageSize >= filteredOutLogs.length
+                          : (!stockOutHasNextPage || stockOutPageLoading)
+                      }
+                      className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:pointer-events-none text-white rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+                    >
+                      Next
+                    </button>
+                  </div>
                 </div>
 
                 {/* Edit Stock Out Log Modal */}
@@ -6885,8 +8846,8 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const cur = parseInt(editingStockOutLog.out) || 0;
-                                    setEditingStockOutLog({ ...editingStockOutLog, out: Math.max(0, cur - 1) });
+                                    const cur = parseQty(editingStockOutLog.out);
+                                    setEditingStockOutLog({ ...editingStockOutLog, out: roundQty(Math.max(0, cur - 1)) });
                                   }}
                                   className="w-10 h-10 bg-slate-100 hover:bg-rose-50 text-rose-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
                                 >
@@ -6894,21 +8855,41 @@ export default function App() {
                                 </button>
                                 <input 
                                   type="number" 
+                                  step="any"
                                   value={editingStockOutLog.out}
-                                  onChange={(e) => setEditingStockOutLog({ ...editingStockOutLog, out: parseInt(e.target.value) || 0 })}
+                                  onChange={(e) => setEditingStockOutLog({ ...editingStockOutLog, out: e.target.value })}
                                   className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-center text-sm font-bold text-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                                 />
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const cur = parseInt(editingStockOutLog.out) || 0;
-                                    setEditingStockOutLog({ ...editingStockOutLog, out: cur + 1 });
+                                    const cur = parseQty(editingStockOutLog.out);
+                                    setEditingStockOutLog({ ...editingStockOutLog, out: roundQty(cur + 1) });
                                   }}
                                   className="w-10 h-10 bg-slate-100 hover:bg-rose-50 text-rose-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
                                 >
                                   <Plus size={16} />
                                 </button>
                               </div>
+                            </div>
+                            <div className="space-y-1.5 relative">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Company / Brand</label>
+                              <input 
+                                type="text" 
+                                value={editingStockOutLog.company || ''}
+                                onFocus={() => setShowEditOutCompanySuggestions(true)}
+                                onBlur={() => setTimeout(() => setShowEditOutCompanySuggestions(false), 150)}
+                                onChange={(e) => {
+                                  setEditingStockOutLog({ ...editingStockOutLog, company: e.target.value.toUpperCase() });
+                                  setShowEditOutCompanySuggestions(true);
+                                }}
+                                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all uppercase"
+                              />
+                              {showEditOutCompanySuggestions && renderBrandDropdown(
+                                editingStockOutLog.company || '',
+                                (brand) => setEditingStockOutLog({ ...editingStockOutLog, company: brand }),
+                                () => setShowEditOutCompanySuggestions(false)
+                              )}
                             </div>
                             <div className="space-y-1.5">
                               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Work Name</label>
@@ -6976,16 +8957,70 @@ export default function App() {
                             <button 
                               onClick={async () => {
                                 try {
-                                  const originalLog = stockOutLogs.find(l => l.id === editingStockOutLog.id);
+                                  const originalLog =
+                                    stockOutPageLogs.find(l => l.id === editingStockOutLog.id) ||
+                                    stockOutLogs.find(l => l.id === editingStockOutLog.id) ||
+                                    (stockOutSearchPool || []).find(l => l.id === editingStockOutLog.id);
+                                  const newQty = parseQty(editingStockOutLog.out);
                                   if (originalLog) {
-                                    const origQty = Number(originalLog.out) || 0;
-                                    const newQty = Number(editingStockOutLog.out) || 0;
-                                    const delta = origQty - newQty;
-                                    if (delta !== 0) {
-                                      await updateStockByGlobal(editingStockOutLog.size, editingStockOutLog.gsm, delta);
+                                    const origQty = parseQty(originalLog.out);
+                                    const sameSku = normalizeSkuKey(originalLog.size, originalLog.gsm) === normalizeSkuKey(editingStockOutLog.size, editingStockOutLog.gsm);
+                                    if (sameSku) {
+                                      const delta = roundQty(origQty - newQty);
+                                      if (delta !== 0) {
+                                        await applyStockAdjustment({
+                                          size: editingStockOutLog.size,
+                                          gsm: editingStockOutLog.gsm,
+                                          delta,
+                                          force: true,
+                                          source: 'STOCK_OUT_EDIT',
+                                          remarks: editingStockOutLog.remarks || 'Stock Out Log Edited',
+                                          unit: editingStockOutLog.unit
+                                        });
+                                      }
+                                    } else {
+                                      if (origQty > 0) {
+                                        await applyStockAdjustment({
+                                          size: originalLog.size,
+                                          gsm: originalLog.gsm,
+                                          delta: origQty,
+                                          force: true,
+                                          source: 'STOCK_OUT_EDIT',
+                                          remarks: editingStockOutLog.remarks || 'Stock Out Log SKU Changed',
+                                          unit: originalLog.unit
+                                        });
+                                      }
+                                      if (newQty > 0) {
+                                        await applyStockAdjustment({
+                                          size: editingStockOutLog.size,
+                                          gsm: editingStockOutLog.gsm,
+                                          delta: -newQty,
+                                          force: true,
+                                          source: 'STOCK_OUT_EDIT',
+                                          remarks: editingStockOutLog.remarks || 'Stock Out Log SKU Changed',
+                                          unit: editingStockOutLog.unit
+                                        });
+                                      }
                                     }
                                   }
-                                  await updateDoc(doc(db, 'stockOutLogs', editingStockOutLog.id), editingStockOutLog);
+                                  const { _fmtDate, _fmtDeliveryDate, ...cleanLog } = editingStockOutLog;
+                                  const savedComp = String(cleanLog.company || '').trim().toUpperCase();
+                                  await updateDoc(doc(db, 'stockOutLogs', editingStockOutLog.id), {
+                                    ...cleanLog,
+                                    out: newQty,
+                                    company: savedComp
+                                  });
+                                  persistBrandAndPreset(savedComp, {
+                                    itemCode: cleanLog.itemCode,
+                                    workName: cleanLog.workName,
+                                    unit: cleanLog.unit,
+                                    cutSize: cleanLog.cutSize,
+                                    remarks: cleanLog.remarks
+                                  });
+                                  if (savedComp) {
+                                    propagateCompanyToLogs(savedComp, cleanLog.itemCode, cleanLog.workName);
+                                  }
+                                  setStockOutCountRefreshKey(k => k + 1);
                                   logAction(`Updated stock out log: ${editingStockOutLog.workName}`);
                                   setEditingStockOutLog(null);
                                   toast.success('Log updated successfully');
@@ -7005,7 +9040,7 @@ export default function App() {
                   )}
                 </AnimatePresence>
               </div>
-            </motion.div>
+            </div>
           )}
 
           {activeTab === 'Pending Works' && (
@@ -7184,8 +9219,8 @@ export default function App() {
                           <td colSpan={13} className="px-6 py-20 text-slate-400 font-bold uppercase tracking-widest text-xs">No pending works found</td>
                         </tr>
                       ) : (
-                        filteredPendingWorks.map((work) => (
-                          <tr key={work.id} className="hover:bg-slate-50 transition-colors" style={{ height: '10mm' }}>
+                        filteredPendingWorks.map((work, idx) => (
+                          <tr key={work.id ? `${work.id}-${idx}` : `pending_tr_${idx}`} className="hover:bg-slate-50 transition-colors" style={{ height: '10mm' }}>
                             <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[90px]">{formatDate(work.date)}</td>
                             <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[70px]">{work.size}</td>
                             <td className="px-1 py-1 text-[11px] font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap w-[50px]">{work.gsm}</td>
@@ -7324,7 +9359,13 @@ export default function App() {
                                     <Trash2 size={12} />
                                   </button>
                                   <button 
-                                    onClick={() => setDeliveringWork(work)}
+                                    onClick={() => {
+                                      setDeliveryFormData(prev => ({
+                                        ...prev,
+                                        company: resolveCompanyForEntry(work)
+                                      }));
+                                      setDeliveringWork(work);
+                                    }}
                                     className="p-1 text-emerald-500 hover:bg-emerald-50 rounded transition-colors border border-emerald-200"
                                     title="Deliver (with details)"
                                   >
@@ -7337,7 +9378,8 @@ export default function App() {
                                       const success = await handleDeliverWork(work, {
                                         vehicleNumber: 'KL65S7466',
                                         deliveryLocation: 'AKP',
-                                        deliveryDate: new Date().toISOString().split('T')[0]
+                                        deliveryDate: new Date().toISOString().split('T')[0],
+                                        company: resolveCompanyForEntry(work)
                                       });
                                       if (success) {
                                         toast.success(`"${work.workName}" delivered successfully!`);
@@ -7366,8 +9408,8 @@ export default function App() {
                   {filteredPendingWorks.length === 0 ? (
                     <div className="px-6 py-12 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">No pending works found</div>
                   ) : (
-                    filteredPendingWorks.map((work) => (
-                      <div key={work.id} className="p-6 space-y-4">
+                    filteredPendingWorks.map((work, idx) => (
+                      <div key={work.id ? `${work.id}-${idx}` : `pending_mob_${idx}`} className="p-6 space-y-4">
                         <div className="flex items-center justify-between">
                           <div className="text-[10px] font-black text-blue-600 uppercase">{work.itemCode}</div>
                           <div className="text-xs font-bold text-slate-400">{formatDate(work.date)}</div>
@@ -7533,6 +9575,26 @@ export default function App() {
                             <Calendar className="absolute right-6 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" size={20} />
                           </div>
                         </div>
+                        <div className="space-y-2 relative">
+                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Company (CAPS)</label>
+                          <input 
+                            type="text" 
+                            placeholder="E.G. SREEPATHI"
+                            value={deliveryFormData.company || ''}
+                            onFocus={() => setShowDeliverCompanySuggestions(true)}
+                            onBlur={() => setTimeout(() => setShowDeliverCompanySuggestions(false), 150)}
+                            onChange={(e) => {
+                              setDeliveryFormData({ ...deliveryFormData, company: e.target.value.toUpperCase() });
+                              setShowDeliverCompanySuggestions(true);
+                            }}
+                            className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-6 py-4 text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all uppercase"
+                          />
+                          {showDeliverCompanySuggestions && renderBrandDropdown(
+                            deliveryFormData.company || '',
+                            (brand) => setDeliveryFormData({ ...deliveryFormData, company: brand }),
+                            () => setShowDeliverCompanySuggestions(false)
+                          )}
+                        </div>
                         <div className="space-y-2">
                           <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Vehicle Number</label>
                           <input 
@@ -7565,7 +9627,8 @@ export default function App() {
                                 setDeliveryFormData({ 
                                   vehicleNumber: 'KL65S7466', 
                                   deliveryLocation: 'AKP',
-                                  deliveryDate: new Date().toISOString().split('T')[0]
+                                  deliveryDate: new Date().toISOString().split('T')[0],
+                                  company: ''
                                 });
                               }
                               setIsDelivering(false);
@@ -7601,193 +9664,191 @@ export default function App() {
                       initial={{ opacity: 0, scale: 0.95 }}
                       animate={{ opacity: 1, scale: 1 }}
                       exit={{ opacity: 0, scale: 0.95 }}
-                      className="bg-white rounded-[40px] shadow-2xl w-full max-w-3xl overflow-hidden"
+                      className="bg-white rounded-[40px] shadow-2xl w-full max-w-2xl overflow-hidden"
                     >
-                      <div className="bg-[#0f2a43] p-6 flex items-center justify-between text-white">
-                        <div className="flex items-center gap-3">
-                          <Edit2 size={20} />
-                          <h3 className="text-lg font-bold uppercase tracking-widest">EDIT PENDING WORK</h3>
+                      <div className="p-6 sm:p-7 space-y-5">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-3">
+                            <div className="w-10 h-10 bg-rose-50 rounded-2xl flex items-center justify-center text-rose-600">
+                              <Edit2 size={20} />
+                            </div>
+                            <div>
+                              <h3 className="text-xl font-bold text-slate-900 uppercase tracking-tight">Edit Pending Work</h3>
+                              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Modify existing pending work details</p>
+                            </div>
+                          </div>
+                          <button 
+                            onClick={() => setEditingPendingWork(null)}
+                            className="p-2 hover:bg-slate-100 rounded-xl transition-colors text-slate-400"
+                          >
+                            <X size={20} />
+                          </button>
                         </div>
-                        <button 
-                          onClick={() => setEditingPendingWork(null)}
-                          className="p-2 hover:bg-white/10 rounded-xl transition-colors"
-                        >
-                          <X size={20} />
-                        </button>
-                      </div>
-                      <div className="p-8 space-y-6">
-                        <div className="grid grid-cols-2 gap-6">
-                          <div className="space-y-1.5">
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-3.5">
+                          <div className="space-y-1">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Date</label>
                             <input 
-                              type="text" 
-                              value={editingPendingWork.date}
+                              type="date" 
+                              value={editingPendingWork.date || ''}
                               onChange={(e) => setEditingPendingWork({ ...editingPendingWork, date: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                             />
                           </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Company</label>
-                            <input 
-                              type="text" 
-                              value={editingPendingWork.company}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, company: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Size</label>
-                            <input 
-                              type="text" 
-                              value={editingPendingWork.size}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, size: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">GSM</label>
-                            <input 
-                              type="text" 
-                              value={editingPendingWork.gsm}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, gsm: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Item Code</label>
-                            <input 
-                              type="text" 
-                              value={editingPendingWork.itemCode}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, itemCode: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold text-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
-                          </div>
-                          <div className="space-y-2 col-span-2 bg-blue-50/50 p-4 rounded-2xl border border-blue-100">
+
+                          <div className="space-y-1">
                             <div className="flex items-center justify-between">
-                              <label className="text-[10px] font-black text-blue-900 uppercase tracking-widest">
-                                Work Quantity ({editingPendingWork.unit || 'GROSS'})
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                                Quantity ({editingPendingWork.unit || 'GROSS'})
                               </label>
                               {(() => {
                                 const orig = pendingWorks.find(w => w.id === editingPendingWork.id);
                                 if (!orig) return null;
-                                return (
-                                  <span className="text-[11px] font-bold text-slate-500">
-                                    Original Qty: <strong className="text-slate-800">{orig.qty}</strong>
-                                  </span>
-                                );
+                                const diff = roundQty(parseQty(orig.qty) - parseQty(editingPendingWork.qty));
+                                if (diff > 0) {
+                                  return <span className="text-[10px] font-bold text-emerald-600">+{diff} restore</span>;
+                                }
+                                if (diff < 0) {
+                                  return <span className="text-[10px] font-bold text-amber-600">-{Math.abs(diff)} deduct</span>;
+                                }
+                                return <span className="text-[10px] font-bold text-slate-400">Orig: {formatDisplayQty(orig.qty)}</span>;
                               })()}
                             </div>
-
-                            {/* Direct Input with Minus & Plus Buttons */}
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const cur = parseInt(editingPendingWork.qty) || 0;
-                                  const next = Math.max(0, cur - 1);
-                                  setEditingPendingWork({ ...editingPendingWork, qty: next });
+                                  const cur = parseQty(editingPendingWork.qty);
+                                  setEditingPendingWork({ ...editingPendingWork, qty: roundQty(Math.max(0, cur - 1)) });
                                 }}
-                                className="w-11 h-11 bg-white border-2 border-blue-200 text-blue-600 rounded-xl flex items-center justify-center font-black text-lg hover:bg-blue-100 active:scale-95 transition-all shadow-xs cursor-pointer select-none shrink-0"
-                                title="Decrease Quantity (-1)"
+                                className="w-10 h-10 bg-slate-100 hover:bg-rose-50 text-rose-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
                               >
-                                <Minus size={20} />
+                                <Minus size={16} />
                               </button>
-
-                              <div className="relative flex-1">
-                                <input 
-                                  type="number" 
-                                  value={editingPendingWork.qty}
-                                  onChange={(e) => setEditingPendingWork({ ...editingPendingWork, qty: parseInt(e.target.value) || 0 })}
-                                  className="w-full bg-white border-2 border-blue-200 focus:border-blue-500 rounded-xl px-4 py-2.5 text-center text-lg font-black text-slate-900 focus:outline-none focus:ring-4 focus:ring-blue-500/15 transition-all"
-                                />
-                              </div>
-
+                              <input 
+                                type="number" 
+                                step="any"
+                                min="0"
+                                value={editingPendingWork.qty ?? ''}
+                                onChange={(e) => setEditingPendingWork({ ...editingPendingWork, qty: e.target.value })}
+                                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-center text-sm font-bold text-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                              />
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const cur = parseInt(editingPendingWork.qty) || 0;
-                                  setEditingPendingWork({ ...editingPendingWork, qty: cur + 1 });
+                                  const cur = parseQty(editingPendingWork.qty);
+                                  setEditingPendingWork({ ...editingPendingWork, qty: roundQty(cur + 1) });
                                 }}
-                                className="w-11 h-11 bg-white border-2 border-blue-200 text-blue-600 rounded-xl flex items-center justify-center font-black text-lg hover:bg-blue-100 active:scale-95 transition-all shadow-xs cursor-pointer select-none shrink-0"
-                                title="Increase Quantity (+1)"
+                                className="w-10 h-10 bg-slate-100 hover:bg-rose-50 text-rose-700 border border-slate-200 rounded-xl flex items-center justify-center font-bold transition-all cursor-pointer select-none shrink-0"
                               >
-                                <Plus size={20} />
+                                <Plus size={16} />
                               </button>
                             </div>
-
-                            {/* Presets */}
-                            <div className="flex items-center justify-between gap-1 pt-0.5">
-                              <div className="flex items-center gap-1">
-                                {[-100, -10, -1].map(amt => (
-                                  <button
-                                    key={amt}
-                                    type="button"
-                                    onClick={() => {
-                                      const cur = parseInt(editingPendingWork.qty) || 0;
-                                      const next = Math.max(0, cur + amt);
-                                      setEditingPendingWork({ ...editingPendingWork, qty: next });
-                                    }}
-                                    className="px-2.5 py-1 text-[11px] font-black bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg transition-colors cursor-pointer active:scale-95 shadow-2xs"
-                                  >
-                                    {amt}
-                                  </button>
-                                ))}
-                              </div>
-                              <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest hidden sm:inline">
-                                Adjust
-                              </span>
-                              <div className="flex items-center gap-1">
-                                {[+1, +10, +100].map(amt => (
-                                  <button
-                                    key={amt}
-                                    type="button"
-                                    onClick={() => {
-                                      const cur = parseInt(editingPendingWork.qty) || 0;
-                                      setEditingPendingWork({ ...editingPendingWork, qty: cur + amt });
-                                    }}
-                                    className="px-2.5 py-1 text-[11px] font-black bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg transition-colors cursor-pointer active:scale-95 shadow-2xs"
-                                  >
-                                    +{amt}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            {/* Inventory Impact Banner */}
-                            {(() => {
-                              const orig = pendingWorks.find(w => w.id === editingPendingWork.id);
-                              if (!orig) return null;
-                              const origQty = Number(orig.qty) || 0;
-                              const curQty = Number(editingPendingWork.qty) || 0;
-                              const diff = origQty - curQty;
-                              if (diff > 0) {
-                                return (
-                                  <div className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-xl border border-emerald-200/80 flex items-center justify-between">
-                                    <span>↑ Restores +{diff} {editingPendingWork.unit || 'units'} to Main Inventory</span>
-                                    <span className="text-[10px] font-black bg-emerald-100 px-2 py-0.5 rounded-md">Restoring</span>
-                                  </div>
-                                );
-                              } else if (diff < 0) {
-                                return (
-                                  <div className="text-[11px] font-bold text-amber-700 bg-amber-50 px-3 py-1.5 rounded-xl border border-amber-200/80 flex items-center justify-between">
-                                    <span>↓ Deducts {Math.abs(diff)} {editingPendingWork.unit || 'units'} from Main Inventory</span>
-                                    <span className="text-[10px] font-black bg-amber-100 px-2 py-0.5 rounded-md">Deducting</span>
-                                  </div>
-                                );
-                              }
-                              return (
-                                <p className="text-[10px] font-medium text-slate-500 mt-0.5 text-center">
-                                  ✓ Quantity matches original recorded balance
-                                </p>
-                              );
-                            })()}
                           </div>
-                          <div className="space-y-1.5">
+
+                          <div className="space-y-1 relative">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Company / Brand</label>
+                            <input 
+                              type="text" 
+                              value={editingPendingWork.company || ''}
+                              onFocus={() => setShowEditPendingCompanySuggestions(true)}
+                              onBlur={() => setTimeout(() => setShowEditPendingCompanySuggestions(false), 150)}
+                              onChange={(e) => {
+                                setEditingPendingWork({ ...editingPendingWork, company: e.target.value.toUpperCase() });
+                                setShowEditPendingCompanySuggestions(true);
+                              }}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all uppercase"
+                            />
+                            {showEditPendingCompanySuggestions && renderBrandDropdown(
+                              editingPendingWork.company || '',
+                              (brand) => setEditingPendingWork({ ...editingPendingWork, company: brand }),
+                              () => setShowEditPendingCompanySuggestions(false)
+                            )}
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Work Name</label>
+                            <input 
+                              type="text" 
+                              value={editingPendingWork.workName || ''}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, workName: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Item Code</label>
+                            <input 
+                              type="text" 
+                              value={editingPendingWork.itemCode || ''}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, itemCode: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Size</label>
+                            <input 
+                              type="text" 
+                              value={editingPendingWork.size || ''}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, size: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">GSM</label>
+                            <input 
+                              type="text" 
+                              value={editingPendingWork.gsm || ''}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, gsm: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Cut Size</label>
+                            <input 
+                              type="text" 
+                              value={editingPendingWork.cutSize || ''}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, cutSize: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Unit</label>
+                            <select 
+                              value={editingPendingWork.unit || 'GROSS'}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, unit: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            >
+                              <option value="GROSS">GROSS</option>
+                              <option value="KG">KG</option>
+                              <option value="NET">NET</option>
+                              <option value="CUTTING">Cutting</option>
+                              <option value="PRINTING">Printing</option>
+                              <option value="PACKING">Packing</option>
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Sheets (Override)</label>
+                            <input 
+                              type="number" 
+                              step="any"
+                              value={editingPendingWork.sheets ?? ''}
+                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, sheets: e.target.value })}
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Status</label>
                             <select 
                               value={editingPendingWork.status || 'CUTTING'}
                               onChange={(e) => setEditingPendingWork({ ...editingPendingWork, status: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                             >
                               <option value="CUTTING">Cutting</option>
                               <option value="CUTTING FINISHED">Cutting Finished</option>
@@ -7801,73 +9862,33 @@ export default function App() {
                               <option value="OTHER">Other</option>
                             </select>
                           </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Unit</label>
-                            <select 
-                              value={editingPendingWork.unit}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, unit: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            >
-                              <option value="CUTTING">Cutting</option>
-                              <option value="PRINTING">Printing</option>
-                              <option value="PACKING">Packing</option>
-                            </select>
-                          </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Sheets (Override)</label>
-                            <input 
-                              type="number" 
-                              value={editingPendingWork.sheets}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, sheets: parseInt(e.target.value) || 0 })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
-                          </div>
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Work Name</label>
-                          <input 
-                            type="text" 
-                            value={editingPendingWork.workName}
-                            onChange={(e) => setEditingPendingWork({ ...editingPendingWork, workName: e.target.value })}
-                            className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                          />
-                        </div>
-                        <div className="grid grid-cols-2 gap-6">
-                          <div className="space-y-1.5">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Cut Size</label>
-                            <input 
-                              type="text" 
-                              value={editingPendingWork.cutSize}
-                              onChange={(e) => setEditingPendingWork({ ...editingPendingWork, cutSize: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                            />
-                          </div>
-                          <div className="space-y-1.5">
+
+                          <div className="space-y-1">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Remarks</label>
                             <input 
                               type="text" 
-                              value={editingPendingWork.remarks}
+                              value={editingPendingWork.remarks || ''}
                               onChange={(e) => setEditingPendingWork({ ...editingPendingWork, remarks: e.target.value })}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                             />
                           </div>
                         </div>
 
-                        <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-6 border-t border-slate-100">
+                        <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-4 border-t border-slate-100">
                           <button 
                             type="button"
                             onClick={() => handleDeletePendingWork(editingPendingWork)}
-                            className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl text-xs font-bold uppercase tracking-wider text-rose-600 bg-rose-50 hover:bg-rose-100 transition-all border border-rose-200"
+                            className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-2.5 rounded-2xl text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 transition-colors"
                             title="Delete and restore stock to main inventory"
                           >
                             <Trash2 size={16} />
                             Delete & Restore Stock
                           </button>
 
-                          <div className="flex items-center gap-3 w-full sm:w-auto justify-end">
+                          <div className="flex items-center gap-4 w-full sm:w-auto justify-end">
                             <button 
                               onClick={() => setEditingPendingWork(null)}
-                              className="text-slate-400 font-bold text-xs uppercase tracking-widest hover:text-slate-600 transition-colors px-4 py-2"
+                              className="px-6 py-2.5 text-sm font-bold text-slate-500 hover:text-slate-800 transition-colors"
                             >
                               Cancel
                             </button>
@@ -7875,8 +9896,8 @@ export default function App() {
                               onClick={async () => {
                                 try {
                                   const originalWork = pendingWorks.find(w => w.id === editingPendingWork.id);
-                                  const origQty = originalWork ? (Number(originalWork.qty) || 0) : 0;
-                                  const newQty = Number(editingPendingWork.qty) || 0;
+                                  const origQty = originalWork ? parseQty(originalWork.qty) : 0;
+                                  const newQty = parseQty(editingPendingWork.qty);
                                   const origStatus = originalWork?.status || 'PENDING';
                                   const newStatus = editingPendingWork.status || origStatus;
 
@@ -7899,7 +9920,7 @@ export default function App() {
                                       String(originalWork.gsm || '').toUpperCase().trim() === String(editingPendingWork.gsm || '').toUpperCase().trim();
 
                                     if (sameSku) {
-                                      const delta = origQty - newQty;
+                                      const delta = roundQty(origQty - newQty);
                                       if (delta !== 0) {
                                         await updateStockByGlobal(editingPendingWork.size, editingPendingWork.gsm, delta);
                                         if (delta > 0) {
@@ -7925,12 +9946,27 @@ export default function App() {
                                     cleanStatus = 'CUTTING';
                                   }
 
+                                  const savedPendingCompany = String(editingPendingWork.company || '').trim().toUpperCase();
                                   const workToUpdate = {
                                     ...editingPendingWork,
+                                    qty: newQty,
+                                    sheets: parseQty(editingPendingWork.sheets),
+                                    company: savedPendingCompany,
                                     status: cleanStatus
                                   };
 
                                   await updateDoc(doc(db, 'pendingWorks', editingPendingWork.id), workToUpdate);
+                                  persistBrandAndPreset(savedPendingCompany, {
+                                    itemCode: editingPendingWork.itemCode,
+                                    workName: editingPendingWork.workName,
+                                    unit: editingPendingWork.unit,
+                                    cutSize: editingPendingWork.cutSize,
+                                    priority: editingPendingWork.priority,
+                                    remarks: editingPendingWork.remarks
+                                  });
+                                  if (savedPendingCompany) {
+                                    propagateCompanyToLogs(savedPendingCompany, editingPendingWork.itemCode, editingPendingWork.workName);
+                                  }
                                   await logAction(`Updated pending work: ${editingPendingWork.workName} (Qty: ${newQty})`);
                                   toast.success(`Pending work updated successfully`);
                                   setEditingPendingWork(null);
@@ -7938,9 +9974,10 @@ export default function App() {
                                   handleFirestoreError(error, OperationType.UPDATE, `pendingWorks/${editingPendingWork.id}`);
                                 }
                               }}
-                              className="bg-[#0f2a43] text-white px-10 py-3.5 rounded-2xl font-bold text-xs uppercase tracking-widest hover:bg-slate-800 transition-all shadow-lg shadow-blue-900/20"
+                              className="flex items-center gap-2 bg-rose-600 text-white px-10 py-3 rounded-2xl text-sm font-bold hover:bg-rose-700 transition-all shadow-lg shadow-rose-500/20"
                             >
-                              Update Record
+                              <Save size={18} />
+                              Save Changes
                             </button>
                           </div>
                         </div>
@@ -8084,7 +10121,7 @@ export default function App() {
                           };
 
                           return (
-                            <tr key={entry.key} className={cn("transition-colors", idx % 2 === 1 ? "bg-[#fffde7]" : "bg-white")}>
+                            <tr key={`${entry.key}-${idx}`} className={cn("transition-colors", idx % 2 === 1 ? "bg-[#fffde7]" : "bg-white")}>
                               <td className="px-2 py-2 text-xs font-black text-slate-900 border-r border-slate-200 whitespace-nowrap">{entry.item.size}</td>
                               <td className="px-2 py-2 text-xs font-bold text-slate-800 border-r border-slate-200 whitespace-nowrap">{entry.item.gsm}</td>
                               <td className="px-2 py-2 text-xs font-bold text-slate-500 border-r border-slate-200 whitespace-nowrap">{entry.item.minQuantity || 500}</td>
@@ -8202,7 +10239,7 @@ export default function App() {
                         key: `${item.size}-${item.gsm}`
                       }))
                     )
-                  ).map((entry) => {
+                  ).map((entry, idx) => {
                     const tracking = reorderDrafts[entry.key] || {
                       company: '',
                       ordQty: '0',
@@ -8225,7 +10262,7 @@ export default function App() {
                     };
 
                     return (
-                      <div key={entry.key} className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+                      <div key={`${entry.key}-${idx}`} className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
                         <div className="bg-[#d32f2f] px-4 py-3 flex justify-between items-center">
                           <div>
                             <span className="text-white font-black text-sm">{entry.item.size}</span>
@@ -8379,7 +10416,7 @@ export default function App() {
                       </tr>
                     ) : (
                       reorderHistory.map((entry, idx) => (
-                        <tr key={entry.id} className={idx % 2 === 1 ? "bg-slate-50" : "bg-white"}>
+                        <tr key={entry.id ? `${entry.id}-${idx}` : `reorder_hist_${idx}`} className={idx % 2 === 1 ? "bg-slate-50" : "bg-white"}>
                           <td className="px-4 py-3 text-xs font-bold text-slate-700 whitespace-nowrap">{formatDate(entry.date)}</td>
                           <td className="px-4 py-3 text-xs font-black text-slate-900 whitespace-nowrap">{entry.size}</td>
                           <td className="px-4 py-3 text-xs font-bold text-slate-700 whitespace-nowrap">{entry.gsm}</td>
@@ -8407,7 +10444,7 @@ export default function App() {
               exit={{ opacity: 0, x: -20 }}
             >
               <DemandForecastEngine
-                stockOutLogs={stockOutLogs}
+                stockOutLogs={forecastStockOutLogs.length > 0 ? forecastStockOutLogs : stockOutLogs}
                 inventory={inventory}
                 setActiveTab={setActiveTab}
                 forecastMonth={forecastMonth}
@@ -8568,8 +10605,8 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {staffs.map(staff => (
-                          <tr key={staff.id} className="border-t border-slate-100">
+                        {staffs.map((staff, idx) => (
+                          <tr key={staff.id ? `${staff.id}-${idx}` : `staff_${idx}`} className="border-t border-slate-100">
                             <td className="py-4 font-bold">{staff.name}</td>
                             <td className="py-4">
                               <select 
@@ -8590,8 +10627,8 @@ export default function App() {
                                   isAdmin ? "cursor-pointer hover:text-blue-600" : "cursor-not-allowed opacity-80"
                                 )}
                               >
-                                {roles.map(role => (
-                                  <option key={role.id} value={role.name}>{role.name}</option>
+                                {roles.map((role, rIdx) => (
+                                  <option key={role.id ? `${role.id}-${rIdx}` : `role_${rIdx}`} value={role.name}>{role.name}</option>
                                 ))}
                               </select>
                             </td>
@@ -8658,8 +10695,8 @@ export default function App() {
 
                   {/* Mobile Cards */}
                   <div className="lg:hidden space-y-4">
-                    {staffs.map(staff => (
-                      <div key={staff.id} className="p-4 border border-slate-100 rounded-xl space-y-3">
+                    {staffs.map((staff, idx) => (
+                      <div key={staff.id ? `${staff.id}-${idx}` : `staff_mob_${idx}`} className="p-4 border border-slate-100 rounded-xl space-y-3">
                         <div className="flex justify-between items-start">
                           <div>
                             <h4 className="font-bold text-slate-900">{staff.name}</h4>
@@ -8696,8 +10733,8 @@ export default function App() {
                               }}
                               className="w-full bg-slate-50 p-2 rounded-lg font-bold text-xs text-slate-800 outline-none"
                             >
-                              {roles.map(role => (
-                                <option key={role.id} value={role.name}>{role.name}</option>
+                              {roles.map((role, rIdx) => (
+                                <option key={role.id ? `${role.id}-${rIdx}` : `role_${rIdx}`} value={role.name}>{role.name}</option>
                               ))}
                             </select>
                           </div>
@@ -8762,8 +10799,8 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody>
-                          {approvals.filter(a => a.type === 'User Registration').map(approval => (
-                            <tr key={approval.id} className="border-t border-slate-100">
+                          {approvals.filter(a => a.type === 'User Registration').map((approval, idx) => (
+                            <tr key={approval.id ? `${approval.id}-${idx}` : `app_${idx}`} className="border-t border-slate-100">
                               <td className="py-4 font-bold">{approval.username}</td>
                               <td className="py-4">
                                 <select 
@@ -8777,8 +10814,8 @@ export default function App() {
                                   }}
                                   className="p-2 rounded-lg border border-slate-200"
                                 >
-                                  {roles.map(role => (
-                                    <option key={role.id} value={role.name}>{role.name}</option>
+                                  {roles.map((role, rIdx) => (
+                                    <option key={role.id ? `${role.id}-${rIdx}` : `role_app_${rIdx}`} value={role.name}>{role.name}</option>
                                   ))}
                                 </select>
                               </td>
@@ -8864,8 +10901,8 @@ export default function App() {
 
                     {/* Mobile Cards */}
                     <div className="lg:hidden space-y-4">
-                      {approvals.filter(a => a.type === 'User Registration').map(approval => (
-                        <div key={approval.id} className="p-4 border border-slate-100 rounded-xl space-y-3">
+                      {approvals.filter(a => a.type === 'User Registration').map((approval, idx) => (
+                        <div key={approval.id ? `${approval.id}-${idx}` : `app_mob_${idx}`} className="p-4 border border-slate-100 rounded-xl space-y-3">
                           <div className="flex justify-between items-start">
                             <h4 className="font-bold text-slate-900">{approval.username}</h4>
                             <span className="text-[8px] font-black text-slate-400 uppercase tracking-widest">{approval.status}</span>
@@ -8884,8 +10921,8 @@ export default function App() {
                                 }}
                                 className="w-full bg-slate-50 p-2 rounded-lg font-bold text-xs text-slate-800 outline-none"
                               >
-                                {roles.map(role => (
-                                  <option key={role.id} value={role.name}>{role.name}</option>
+                                {roles.map((role, rIdx) => (
+                                  <option key={role.id ? `${role.id}-${rIdx}` : `role_app_mob_${rIdx}`} value={role.name}>{role.name}</option>
                                 ))}
                               </select>
                             </div>
@@ -8996,8 +11033,8 @@ export default function App() {
                       {approvals.filter(a => a.type === 'Editor Update').length === 0 ? (
                         <div className="text-center py-12 text-slate-400 font-bold uppercase tracking-widest text-xs">No editor updates found</div>
                       ) : (
-                        approvals.filter(a => a.type === 'Editor Update').map(update => (
-                          <div key={update.id} className={cn(
+                        approvals.filter(a => a.type === 'Editor Update').map((update, idx) => (
+                          <div key={update.id ? `${update.id}-${idx}` : `ed_upd_${idx}`} className={cn(
                             "p-4 rounded-2xl border transition-all",
                             update.status === 'Unread' ? "bg-blue-50/50 border-blue-100 shadow-sm" : "bg-white border-slate-100"
                           )}>
@@ -9065,8 +11102,8 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody>
-                          {auditLogs.map(log => (
-                            <tr key={log.id} className="border-t border-slate-100">
+                          {auditLogs.map((log, idx) => (
+                            <tr key={log.id ? `${log.id}-${idx}` : `audit_${idx}`} className="border-t border-slate-100">
                               <td className="py-4 text-slate-500">{log.timestamp?.toDate ? log.timestamp.toDate().toLocaleString() : log.timestamp}</td>
                               <td className="py-4 font-bold">{log.user}</td>
                               <td className="py-4">{log.action}</td>
@@ -9078,8 +11115,8 @@ export default function App() {
 
                     {/* Mobile Cards */}
                     <div className="lg:hidden space-y-4">
-                      {auditLogs.map(log => (
-                        <div key={log.id} className="p-4 border border-slate-100 rounded-xl space-y-2">
+                      {auditLogs.map((log, idx) => (
+                        <div key={log.id ? `${log.id}-${idx}` : `audit_mob_${idx}`} className="p-4 border border-slate-100 rounded-xl space-y-2">
                           <div className="flex justify-between items-center">
                             <span className="text-[8px] font-black text-slate-400 uppercase tracking-widest">{log.timestamp?.toDate ? log.timestamp.toDate().toLocaleString() : log.timestamp}</span>
                             <span className="font-bold text-slate-900 text-xs">{log.user}</span>
@@ -9350,7 +11387,7 @@ export default function App() {
                       </div>
                     ) : (
                       jobCards.map((card, idx) => (
-                        <div key={card.id} className="relative group print:break-inside-avoid w-full flex justify-center lg:w-auto">
+                        <div key={card.id ? `${card.id}-${idx}` : `jobcard_${idx}`} className="relative group print:break-inside-avoid w-full flex justify-center lg:w-auto">
                           <div className="absolute -top-2 -right-2 opacity-0 group-hover:opacity-100 transition-opacity z-10 print:hidden flex gap-2">
                             <button 
                               onClick={() => {
@@ -9739,7 +11776,7 @@ export default function App() {
                             <span className="text-[10px] font-black text-blue-600 uppercase tracking-widest">AVAILABLE STOCK</span>
                             <p className="text-2xl font-black text-blue-900">
                               {workOrderReview.size.includes('*') 
-                                ? Math.round(workOrderReview.availableStock)
+                                ? roundQty(workOrderReview.availableStock)
                                 : workOrderReview.availableStock.toLocaleString()} 
                               <span className="text-xs font-bold text-blue-500"> {workOrderReview.size.includes('*') ? 'gross' : 'kg'}</span>
                             </p>
@@ -9751,7 +11788,7 @@ export default function App() {
                               workOrderReview.projectedBalance < 0 ? "text-rose-600" : "text-emerald-700"
                             )}>
                               {workOrderReview.size.includes('*')
-                                ? Math.round(workOrderReview.projectedBalance)
+                                ? roundQty(workOrderReview.projectedBalance)
                                 : workOrderReview.projectedBalance.toLocaleString()} 
                               <span className="text-xs font-bold"> {workOrderReview.size.includes('*') ? 'gross' : 'kg'}</span>
                             </p>
@@ -9771,7 +11808,7 @@ export default function App() {
                               workOrderReview.negativeVariance > 0 ? "text-rose-700" : "text-emerald-700"
                             )}>
                               {workOrderReview.size.includes('*')
-                                ? Math.round(workOrderReview.negativeVariance)
+                                ? roundQty(workOrderReview.negativeVariance)
                                 : workOrderReview.negativeVariance.toLocaleString()} 
                               <span className="text-xs font-bold"> {workOrderReview.size.includes('*') ? 'gross' : 'kg'}</span>
                             </p>
@@ -9782,7 +11819,7 @@ export default function App() {
                           <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-center gap-3 text-rose-800">
                             <AlertTriangle size={20} className="text-rose-600 shrink-0" />
                             <p className="text-xs font-bold">
-                              Stock shortage detected! Proceeding will record a negative stock variance of {Math.round(workOrderReview.negativeVariance)} {workOrderReview.size.includes('*') ? 'gross' : 'kg'} in Pending Works and inventory logs.
+                              Stock shortage detected! Proceeding will record a negative stock variance of {roundQty(workOrderReview.negativeVariance)} {workOrderReview.size.includes('*') ? 'gross' : 'kg'} in Pending Works and inventory logs.
                             </p>
                           </div>
                         )}
@@ -9823,9 +11860,9 @@ export default function App() {
                             if (companyMatch) {
                               companyVal = companyMatch[1].trim().toUpperCase();
                             } else if (extractedItemCode) {
-                              const lastLog = stockOutLogs.find(log => log.itemCode === extractedItemCode && log.company) || pendingWorks.find(w => w.itemCode === extractedItemCode && w.company);
-                              if (lastLog && lastLog.company) {
-                                companyVal = lastLog.company.toUpperCase();
+                              const preset = findPresetByItemCode(extractedItemCode);
+                              if (preset && preset.company) {
+                                companyVal = preset.company;
                               }
                             }
                           }
@@ -9954,7 +11991,6 @@ export default function App() {
               </motion.div>
             )}
           </AnimatePresence>
-        </AnimatePresence>
 
         {/* Global Stock Out Modal */}
         <AnimatePresence>
@@ -10018,6 +12054,7 @@ export default function App() {
                         placeholder="SREEPATHI"
                         value={stockOutItem.formData.company || ''}
                         onFocus={() => setShowCompanySuggestions(true)}
+                        onBlur={() => setTimeout(() => setShowCompanySuggestions(false), 150)}
                         onChange={(e) => {
                           const val = e.target.value.toUpperCase();
                           setStockOutItem({
@@ -10028,35 +12065,13 @@ export default function App() {
                         }}
                         className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                       />
-                      {showCompanySuggestions && (
-                        <div className="absolute z-50 left-0 right-0 mt-1 bg-white border border-slate-200 rounded-2xl shadow-xl max-h-48 overflow-y-auto">
-                          {(() => {
-                            const set = new Set<string>();
-                            stockOutLogs.forEach(l => { if (l.company) set.add(l.company.toUpperCase()); });
-                            pendingWorks.forEach(w => { if (w.company) set.add(w.company.toUpperCase()); });
-                            const suggestions: string[] = Array.from(set).sort();
-                            const queryText = (stockOutItem.formData.company || '').toUpperCase();
-                            const filtered = suggestions.filter(c => c.includes(queryText) || c.startsWith(queryText));
-                            if (filtered.length === 0) {
-                              return <div className="px-4 py-2 text-xs text-slate-400 italic">Type to save/add new company</div>;
-                            }
-                            return filtered.map((comp: string, idx: number) => (
-                              <div
-                                key={idx}
-                                onClick={() => {
-                                  setStockOutItem({
-                                    ...stockOutItem,
-                                    formData: { ...stockOutItem.formData, company: comp }
-                                  });
-                                  setShowCompanySuggestions(false);
-                                }}
-                                className="px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer border-b border-slate-50 last:border-0"
-                              >
-                                {comp}
-                              </div>
-                            ));
-                          })()}
-                        </div>
+                      {showCompanySuggestions && renderBrandDropdown(
+                        stockOutItem.formData.company || '',
+                        (brand) => setStockOutItem({
+                          ...stockOutItem,
+                          formData: { ...stockOutItem.formData, company: brand }
+                        }),
+                        () => setShowCompanySuggestions(false)
                       )}
                     </div>
                     <div className="space-y-1.5">
@@ -10083,7 +12098,7 @@ export default function App() {
                         value={stockOutItem.formData.itemCode || ''}
                         onChange={(e) => {
                           const newCode = e.target.value.toUpperCase();
-                          const lastLog = stockOutLogs.find(log => log.itemCode === newCode) || pendingWorks.find(w => w.itemCode === newCode);
+                          const lastLog = findPresetByItemCode(newCode);
                           if (lastLog) {
                             const autoStatus = (lastLog.status && lastLog.status.toUpperCase() !== 'DELIVERED') 
                               ? lastLog.status 
@@ -10093,7 +12108,7 @@ export default function App() {
                               formData: {
                                 ...stockOutItem.formData,
                                 itemCode: newCode,
-                                company: lastLog.company || stockOutItem.formData.company,
+                                company: lastLog.company ? String(lastLog.company).toUpperCase() : stockOutItem.formData.company,
                                 workName: lastLog.workName || stockOutItem.formData.workName,
                                 unit: lastLog.unit || stockOutItem.formData.unit,
                                 cuttingSize: lastLog.cutSize || stockOutItem.formData.cuttingSize,
@@ -10121,6 +12136,20 @@ export default function App() {
                           ...stockOutItem,
                           formData: { ...stockOutItem.formData, workName: e.target.value }
                         })}
+                        onBlur={() => {
+                          if (!String(stockOutItem.formData.company || '').trim() && stockOutItem.formData.workName) {
+                            const inferred = resolveCompanyForEntry({
+                              workName: stockOutItem.formData.workName,
+                              itemCode: stockOutItem.formData.itemCode
+                            });
+                            if (inferred) {
+                              setStockOutItem(prev => prev ? ({
+                                ...prev,
+                                formData: { ...prev.formData, company: inferred }
+                              }) : prev);
+                            }
+                          }
+                        }}
                         className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                       />
                     </div>
