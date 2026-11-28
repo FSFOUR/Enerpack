@@ -406,6 +406,13 @@ const inventoryData: { title: string, subSections: { title: string, items: any[]
             minQuantity: 500
           },
           {
+            size: "60*57.5",
+            gsm: "280",
+            stock: 450,
+            isLow: false,
+            minQuantity: 500
+          },
+          {
             size: "60*77.5",
             gsm: "280",
             stock: 44,
@@ -11669,8 +11676,31 @@ export default function App() {
                       placeholder="Paste WhatsApp work-order message here...&#10;Item : FW10004 Fera green&#10;Size : 54*86&#10;Gsm : 280&#10;Quantity : 35 gross ( ener )"
                       value={workOrderInputText}
                       onChange={(e) => setWorkOrderInputText(e.target.value)}
-                      className="flex-1 w-full bg-slate-50 border border-slate-100 rounded-xl p-4 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 transition-all resize-none min-h-[180px]"
+                      className="w-full bg-slate-50 border border-slate-100 rounded-xl p-3 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 transition-all resize-none h-[120px]"
                     />
+                    <div className="space-y-1.5 pt-1">
+                      <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest">QUICK WORK ORDER PRESETS</span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setWorkOrderInputText("Item : FD10421 Milan Dates Gram Green\nSize : 67x75\nGsm : 280\nQuantity : 2600 sheets")}
+                          className="text-[10px] font-bold bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 p-2 rounded-xl text-left transition-all truncate cursor-pointer"
+                          title="Milan Dates Gram Green (67x75, 280 GSM, 2600 sheets)"
+                        >
+                          <div className="font-black text-blue-600 truncate">FD10421 Milan</div>
+                          <div className="text-[9px] text-slate-500">67x75 • 280 GSM • 2600 sh</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setWorkOrderInputText("Item : FD10366 Parisons Teddi Choco Donut\nSize : 60*57.5\nGsm : 280\nQuantity : 5100 sheets")}
+                          className="text-[10px] font-bold bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 p-2 rounded-xl text-left transition-all truncate cursor-pointer"
+                          title="Parisons Teddi Choco Donut (60*57.5, 280 GSM, 5100 sheets)"
+                        >
+                          <div className="font-black text-blue-600 truncate">FD10366 Parisons</div>
+                          <div className="text-[9px] text-slate-500">60*57.5 • 280 GSM • 5100 sh</div>
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="space-y-3">
